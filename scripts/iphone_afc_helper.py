@@ -1,0 +1,1110 @@
+#!/usr/bin/env python3
+"""Mosaic iPhone bridge: strictly READ-ONLY access to an iPhone/iPad's /DCIM over USB (AFC).
+
+Daemon:      iphone_afc_helper.py --serve --port 0 --token <hex>
+Standalone:  iphone_afc_helper.py devices
+             iphone_afc_helper.py folders <serial>
+             iphone_afc_helper.py media   <serial> [--folder DCIM/102APPLE]
+             iphone_afc_helper.py pull    <serial> <remote_path> <workspace>/selected_media/<name>
+
+Read-only guarantee
+-------------------
+`ReadOnlyAfc` is the only object that ever holds an `AfcService`. It exposes directory listing,
+stat, open (the mode is hard-coded to "r"), positional read and handle close, and nothing else.
+The only bytes this program writes go to this Mac: approved copies inside `selected_media/`
+(see `LocalCopy`) and photo-thumbnail scratch files that are removed before the response is sent.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+from importlib.util import find_spec
+
+PYTHON_FALLBACK = "/Users/debsouryadatta/.local/share/uv/tools/pymobiledevice3/bin/python"
+
+
+def _ensure_runtime() -> None:
+    """Re-exec under the interpreter that owns pymobiledevice3 when started with another Python."""
+    if all(find_spec(name) for name in ("pymobiledevice3", "starlette", "uvicorn")):
+        return
+    candidates = []
+    tool = shutil.which("pymobiledevice3") or os.path.expanduser("~/.local/bin/pymobiledevice3")
+    try:
+        with open(tool, "rb") as script:
+            first_line = script.readline().decode("utf-8", "replace").strip()
+        if first_line.startswith("#!"):
+            candidates.append(first_line[2:].strip())
+    except OSError:
+        pass
+    candidates.append(PYTHON_FALLBACK)
+    if not os.environ.get("MOSAIC_HELPER_REEXEC"):
+        for python in candidates:
+            if os.access(python, os.X_OK):
+                os.environ["MOSAIC_HELPER_REEXEC"] = "1"
+                os.execv(python, [python, os.path.abspath(__file__), *sys.argv[1:]])
+    sys.exit("pymobiledevice3 is not installed. Run: uv tool install pymobiledevice3 --with starlette --with uvicorn")
+
+
+if __name__ == "__main__":
+    _ensure_runtime()
+
+import argparse
+import asyncio
+import hashlib
+import hmac
+import json
+import logging
+import posixpath
+import re
+import secrets
+import socket
+import subprocess
+import tempfile
+import time
+from contextlib import suppress
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Optional, TypeVar
+from urllib.parse import parse_qs, quote
+
+import uvicorn
+from pymobiledevice3 import usbmux
+from pymobiledevice3.exceptions import (
+    AfcException,
+    AfcFileNotFoundError,
+    DeviceNotFoundError,
+    FatalPairingError,
+    InvalidConnectionError,
+    MuxException,
+    NoDeviceConnectedError,
+    NotPairedError,
+    NotTrustedError,
+    PairingError,
+    PasscodeRequiredError,
+)
+from pymobiledevice3.lockdown import create_using_usbmux
+from pymobiledevice3.services.afc import AfcService
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+log = logging.getLogger("mosaic.afc")
+T = TypeVar("T")
+
+VIDEO_MIME = {"mov": "video/quicktime", "mp4": "video/mp4", "m4v": "video/x-m4v"}
+PHOTO_MIME = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "heic": "image/heic",
+    "png": "image/png",
+    "webp": "image/webp",
+    "dng": "image/x-adobe-dng",
+}
+MEDIA_MIME = {**VIDEO_MIME, **PHOTO_MIME}
+
+LOCKED_MESSAGE = "Unlock your iPhone and tap 'Trust This Computer' to browse read-only."
+# PairingError covers PasswordRequired, PairingDialogResponsePending, UserDeniedPairing and InvalidHostID.
+LOCKED_ERRORS = (
+    PairingError,
+    NotPairedError,
+    NotTrustedError,
+    FatalPairingError,
+    PasscodeRequiredError,
+    InvalidConnectionError,
+    MuxException,
+)
+
+CONNECT_TIMEOUT = 10.0
+AFC_TIMEOUT = 20.0
+TREE_TTL = 15.0
+STAT_TTL = 120.0
+STAT_CONCURRENCY = 32
+FIRST_CHUNK = 128 * 1024
+STREAM_CHUNK = 512 * 1024
+PULL_CHUNK = 1024 * 1024
+THUMB_SIZE = 480
+PHOTO_HEADER_BYTES = 512 * 1024
+TOTALS_WAIT = 2.5
+
+
+# --------------------------------------------------------------------------------------------------
+# Errors
+# --------------------------------------------------------------------------------------------------
+
+
+class HelperError(Exception):
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+    def body(self) -> dict[str, Any]:
+        return {"ok": False, "error": self.code, "message": self.message}
+
+
+class DeviceLocked(HelperError):
+    def __init__(self, name: Optional[str] = None) -> None:
+        super().__init__(423, "locked", LOCKED_MESSAGE)
+        self.name = name
+
+
+class SessionLost(Exception):
+    """The USB connection dropped while an AFC operation was in flight."""
+
+
+# --------------------------------------------------------------------------------------------------
+# Read-only AFC access
+# --------------------------------------------------------------------------------------------------
+
+
+class ReadOnlyAfc:
+    """The complete set of operations Mosaic can perform on an iPhone."""
+
+    def __init__(self, afc: AfcService, lockdown: Any) -> None:
+        self.__afc = afc
+        self.__lockdown = lockdown
+        # pymobiledevice3 leaves in-flight requests pending forever on a clean EOF, so every
+        # operation races against this watcher instead of trusting the request to fail.
+        self.__closed = asyncio.create_task(afc.wait_terminated())
+
+    @property
+    def alive(self) -> bool:
+        return not self.__closed.done()
+
+    async def __run(self, operation: Awaitable[T]) -> T:
+        task = asyncio.ensure_future(operation)
+        try:
+            await asyncio.wait({task, self.__closed}, timeout=AFC_TIMEOUT, return_when=asyncio.FIRST_COMPLETED)
+            if not task.done():
+                raise SessionLost("The iPhone stopped responding.")
+            return task.result()
+        except AfcException:
+            raise  # The device answered with an error status; the connection itself is fine.
+        except SessionLost:
+            raise
+        except Exception as exc:
+            raise SessionLost(str(exc) or type(exc).__name__) from exc
+        finally:
+            if not task.done():
+                task.cancel()
+
+    async def listdir(self, path: str) -> list[str]:
+        return await self.__run(self.__afc.listdir(path))
+
+    async def stat(self, path: str) -> dict[str, Any]:
+        return await self.__run(self.__afc.stat(path))
+
+    async def open_for_reading(self, path: str) -> int:
+        return await self.__run(self.__afc.fopen(path, "r"))
+
+    async def pread(self, handle: int, size: int, offset: int) -> bytes:
+        return await self.__run(self.__afc.pread(handle, size, offset))
+
+    async def close_handle(self, handle: int) -> None:
+        await self.__run(self.__afc.fclose(handle))
+
+    async def disconnect(self) -> None:
+        self.__closed.cancel()
+        for closing in (self.__afc.aclose(), self.__lockdown.close()):
+            with suppress(Exception):
+                await asyncio.wait_for(closing, 3)
+
+
+@dataclass
+class FolderScan:
+    name: str
+    path: str
+    files: list[str] = field(default_factory=list)
+    children: list["FolderScan"] = field(default_factory=list)
+
+    @property
+    def count(self) -> int:
+        return len(self.files) + sum(child.count for child in self.children)
+
+    def all_files(self) -> list[str]:
+        return self.files + [path for child in self.children for path in child.all_files()]
+
+    def find(self, path: str) -> Optional["FolderScan"]:
+        if self.path == path:
+            return self
+        return next((hit for child in self.children if (hit := child.find(path))), None)
+
+    def to_node(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "path": self.path,
+            "itemCount": self.count,
+            "children": [child.to_node() for child in self.children],
+        }
+
+
+@dataclass
+class Session:
+    serial: str
+    name: str
+    product_type: str
+    product_version: str
+    model: str
+    afc: ReadOnlyAfc
+    tree: Optional[FolderScan] = None
+    tree_expires: float = 0.0
+    total_bytes: int = 0
+    stats: dict[str, tuple[float, dict[str, Any]]] = field(default_factory=dict)
+    probes: dict[tuple[str, int], dict[str, Any]] = field(default_factory=dict)
+    scan_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def bare_serial(device_id: str) -> str:
+    return device_id.removeprefix("iphone:")
+
+
+def clean_media_path(path: str) -> str:
+    """Normalise a client path to `DCIM/...`, refusing anything outside the camera roll."""
+    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    if not parts or parts[0] != "DCIM" or any(part in (".", "..") or "\x00" in part for part in parts):
+        raise HelperError(400, "invalid_path", "Only paths inside DCIM can be read.")
+    return "/".join(parts)
+
+
+def extension(path: str) -> str:
+    return posixpath.splitext(path)[1].lstrip(".").lower()
+
+
+def iso_utc(value: Any) -> str:
+    # pymobiledevice3 returns naive datetimes in the Mac's local time zone.
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class DeviceManager:
+    """Keeps one warm read-only AFC session per device and reconnects after unplug/replug."""
+
+    def __init__(self, include_network: bool = False, totals_wait: Optional[float] = None) -> None:
+        self.include_network = include_network
+        self.totals_wait = totals_wait  # None waits for exact totals; the server caps it to stay responsive.
+        self._totals: dict[str, asyncio.Task[int]] = {}
+        self.sessions: dict[str, Session] = {}
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._names: dict[str, str] = {}
+
+    # ---- discovery and sessions ----
+
+    async def attached(self) -> dict[str, str]:
+        """serial -> connection type, preferring USB when a device is visible both ways."""
+        found: dict[str, str] = {}
+        for device in await usbmux.list_devices():
+            if device.is_usb:
+                found[device.serial] = device.connection_type
+            elif self.include_network:
+                found.setdefault(device.serial, device.connection_type)
+        return found
+
+    async def session(self, device_id: str) -> Session:
+        serial = bare_serial(device_id)
+        lock = self._locks.setdefault(serial, asyncio.Lock())
+        async with lock:
+            current = self.sessions.get(serial)
+            if current and current.afc.alive:
+                return current
+            if current:
+                del self.sessions[serial]
+                await current.afc.disconnect()
+            try:
+                session = await asyncio.wait_for(self._connect(serial), CONNECT_TIMEOUT)
+            except HelperError:
+                raise
+            except (NoDeviceConnectedError, DeviceNotFoundError) as exc:
+                raise HelperError(404, "disconnected", "This iPhone is no longer connected.") from exc
+            except LOCKED_ERRORS as exc:
+                log.info("device locked or untrusted: %s", type(exc).__name__)
+                raise DeviceLocked(self._names.get(serial)) from exc
+            except (asyncio.TimeoutError, TimeoutError) as exc:
+                raise HelperError(
+                    503, "timeout", "The iPhone did not respond. Unlock it, then reconnect the cable."
+                ) from exc
+            except Exception as exc:
+                log.warning("connect failed: %s: %s", type(exc).__name__, exc)
+                raise HelperError(503, "connect_failed", f"Could not open the iPhone ({type(exc).__name__}).") from exc
+            self.sessions[serial] = session
+            return session
+
+    async def _connect(self, serial: str) -> Session:
+        connection_type = (await self.attached()).get(serial)
+        if connection_type is None:
+            raise HelperError(404, "disconnected", "This iPhone is no longer connected.")
+        lockdown = await create_using_usbmux(serial=serial, autopair=False, connection_type=connection_type)
+        try:
+            values = lockdown.all_values or {}
+            name = values.get("DeviceName") or lockdown.display_name or "iPhone"
+            self._names[serial] = name
+            # With autopair=False an untrusted phone yields an unpaired client rather than an exception.
+            if not lockdown.paired:
+                raise DeviceLocked(name)
+            afc = AfcService(lockdown)
+            await afc.connect()
+        except BaseException:
+            with suppress(Exception):
+                await lockdown.close()
+            raise
+        return Session(
+            serial=serial,
+            name=name,
+            product_type=values.get("ProductType", ""),
+            product_version=values.get("ProductVersion", ""),
+            model=lockdown.display_name or values.get("ProductType", "iPhone"),
+            afc=ReadOnlyAfc(afc, lockdown),
+        )
+
+    async def call(self, device_id: str, operation: Callable[[Session], Awaitable[T]]) -> T:
+        """Run a read against the device, reconnecting once if the cable or session dropped."""
+        for attempt in (1, 2):
+            session = await self.session(device_id)
+            try:
+                return await operation(session)
+            except SessionLost as exc:
+                await self.drop(session)
+                if attempt == 2:
+                    raise HelperError(503, "disconnected", "The iPhone disconnected during the read.") from exc
+            except AfcFileNotFoundError as exc:
+                raise HelperError(404, "not_found", "That file is no longer on the iPhone.") from exc
+            except AfcException as exc:
+                raise HelperError(502, "afc_error", str(exc)) from exc
+        raise AssertionError("unreachable")
+
+    async def drop(self, session: Session) -> None:
+        if self.sessions.get(session.serial) is session:
+            del self.sessions[session.serial]
+        await session.afc.disconnect()
+
+    async def close(self) -> None:
+        for task in self._totals.values():
+            task.cancel()
+        await asyncio.gather(*self._totals.values(), return_exceptions=True)
+        for session in list(self.sessions.values()):
+            await self.drop(session)
+
+    # ---- catalog ----
+
+    async def list_devices(self) -> list[dict[str, Any]]:
+        try:
+            serials = await self.attached()
+        except Exception as exc:
+            log.warning("usbmuxd unavailable: %s", exc)
+            return []
+        for serial in set(self.sessions) - set(serials):
+            await self.drop(self.sessions[serial])
+        return list(await asyncio.gather(*(self._describe(serial) for serial in serials)))
+
+    async def _describe(self, serial: str) -> dict[str, Any]:
+        info: dict[str, Any] = {
+            "id": f"iphone:{serial}",
+            "name": self._names.get(serial, "iPhone"),
+            "kind": "iphone",
+            "protocol": "AFC + ImageCaptureCore",
+            "status": "ready",
+            "mountPath": "/DCIM",
+            "itemCount": 0,
+            "totalBytes": 0,
+            "readOnly": True,
+        }
+        try:
+            session = await self.session(serial)
+            info.update(
+                name=session.name,
+                model=session.model,
+                productType=session.product_type,
+                productVersion=session.product_version,
+                statusMessage=f"{session.model} · iOS {session.product_version}",
+            )
+            info["itemCount"] = (await self.tree(serial)).count
+            info["totalBytes"] = await self._total_bytes(session)
+        except DeviceLocked as exc:
+            info.update(name=exc.name or info["name"], status="locked", statusMessage=exc.message)
+        except HelperError as exc:
+            status = "disconnected" if exc.code == "disconnected" else "error"
+            info.update(status=status, statusMessage=exc.message)
+        return info
+
+    async def _total_bytes(self, session: Session) -> int:
+        """Sum of file sizes. A first scan of a huge camera roll keeps running past `totals_wait`."""
+
+        async def total() -> int:
+            session.total_bytes = sum(item["sizeBytes"] for item in await self.media(session.serial))
+            return session.total_bytes
+
+        task = self._totals.get(session.serial)
+        if task is None or task.done():
+            task = self._totals[session.serial] = asyncio.create_task(total())
+        done, _ = await asyncio.wait({task}, timeout=self.totals_wait)
+        return task.result() if done else session.total_bytes
+
+    async def tree(self, device_id: str, refresh: bool = False) -> FolderScan:
+        async def scan(session: Session) -> FolderScan:
+            async with session.scan_lock:
+                if refresh or session.tree is None or time.monotonic() > session.tree_expires:
+                    session.tree = await self._scan_folder(session.afc, "DCIM")
+                    session.tree_expires = time.monotonic() + TREE_TTL
+                return session.tree
+
+        return await self.call(device_id, scan)
+
+    async def _scan_folder(self, afc: ReadOnlyAfc, path: str) -> FolderScan:
+        scan = FolderScan(posixpath.basename(path), path)
+        maybe_dirs = []
+        for name in sorted(await afc.listdir("/" + path)):
+            if name.startswith("."):
+                continue
+            child, ext = f"{path}/{name}", extension(name)
+            if ext in MEDIA_MIME:
+                scan.files.append(child)
+            elif not ext:  # .AAE/.THM and other sidecars always carry an extension; folders never do.
+                maybe_dirs.append(child)
+        for child in maybe_dirs:
+            try:
+                if (await afc.stat("/" + child)).get("st_ifmt") == "S_IFDIR":
+                    scan.children.append(await self._scan_folder(afc, child))
+            except AfcException as exc:
+                log.warning("skipping unreadable folder %s: %s", child, exc)
+        return scan
+
+    async def media(self, device_id: str, folder: Optional[str] = None, refresh: bool = False) -> list[dict[str, Any]]:
+        folder = clean_media_path(folder) if folder else "DCIM"
+        scan = (await self.tree(device_id, refresh)).find(folder)
+        if scan is None:
+            raise HelperError(404, "not_found", "That folder is not on the iPhone.")
+        paths = scan.all_files()
+
+        async def collect(session: Session) -> list[dict[str, Any]]:
+            limit = asyncio.Semaphore(STAT_CONCURRENCY)
+
+            async def one(path: str) -> Optional[dict[str, Any]]:
+                cached = session.stats.get(path)
+                if refresh or cached is None or cached[0] < time.monotonic():
+                    async with limit:
+                        try:
+                            cached = (time.monotonic() + STAT_TTL, await session.afc.stat("/" + path))
+                        except AfcException:
+                            session.stats.pop(path, None)
+                            return None  # Deleted on the phone between listing and stat.
+                    session.stats[path] = cached
+                return self._item(session, path, cached[1]) if cached[1].get("st_ifmt") == "S_IFREG" else None
+
+            tasks = [asyncio.create_task(one(path)) for path in paths]
+            try:
+                return [item for item in await asyncio.gather(*tasks) if item]
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+        items = await self.call(device_id, collect)
+        items.sort(key=lambda item: (item["createdAt"], item["relativePath"]), reverse=True)
+        return items
+
+    def _item(self, session: Session, path: str, stat: dict[str, Any]) -> dict[str, Any]:
+        device_id, ext = f"iphone:{session.serial}", extension(path)
+        return {
+            "id": media_id(device_id, path),
+            "deviceId": device_id,
+            "relativePath": path,
+            "folderPath": posixpath.dirname(path),
+            "filename": posixpath.basename(path),
+            "kind": "video" if ext in VIDEO_MIME else "photo",
+            "ext": ext,
+            "mimeType": MEDIA_MIME[ext],
+            "sizeBytes": stat["st_size"],
+            "createdAt": iso_utc(stat["st_birthtime"]),
+            "modifiedAt": iso_utc(stat["st_mtime"]),
+            # Duration, dimensions, codec... appear once /probe has been requested for the file.
+            **session.probes.get((path, stat["st_size"]), {}),
+        }
+
+
+def media_id(device_id: str, path: str) -> str:
+    """sha256("<deviceId>\\n<relativePath>")[:24]; `media-bridge` uses the same formula."""
+    return hashlib.sha256(f"{device_id}\n{path}".encode()).hexdigest()[:24]
+
+
+class RemoteFile:
+    """A file on the iPhone opened read-only; survives one reconnect in the middle of a stream."""
+
+    def __init__(self, manager: DeviceManager, device_id: str, path: str) -> None:
+        self.manager = manager
+        self.device_id = device_id
+        self.path = path
+        self.size = 0
+        self.modified: Optional[datetime] = None
+        self._session: Optional[Session] = None
+        self._handle: Optional[int] = None
+
+    async def stat(self) -> "RemoteFile":
+        info = await self.manager.call(self.device_id, lambda session: session.afc.stat("/" + self.path))
+        if info.get("st_ifmt") != "S_IFREG":
+            raise HelperError(404, "not_found", "That path is not a file.")
+        self.size, self.modified = info["st_size"], info["st_mtime"]
+        return self
+
+    @property
+    def etag(self) -> str:
+        stamp = int(self.modified.timestamp()) if self.modified else 0
+        return f'"{self.size:x}-{stamp:x}"'
+
+    async def pread(self, size: int, offset: int) -> bytes:
+        async def read(session: Session) -> bytes:
+            if self._handle is None or self._session is not session:
+                self._session, self._handle = session, None
+                self._handle = await session.afc.open_for_reading("/" + self.path)
+            return await session.afc.pread(self._handle, size, offset)
+
+        return await self.manager.call(self.device_id, read)
+
+    async def close(self) -> None:
+        session, handle = self._session, self._handle
+        self._session = self._handle = None
+        if session is None or handle is None or not session.afc.alive:
+            return
+
+        async def close_handle() -> None:
+            with suppress(SessionLost, AfcException):
+                await session.afc.close_handle(handle)
+
+        # Shielded so a cancelled request cannot leak a file handle on the phone.
+        await asyncio.shield(asyncio.create_task(close_handle()))
+
+
+# --------------------------------------------------------------------------------------------------
+# HTTP Range streaming
+# --------------------------------------------------------------------------------------------------
+
+
+def parse_range(header: Optional[str], size: int) -> Optional[tuple[int, int]]:
+    """Inclusive (start, end), or None to send the whole file. Raises 416 when unsatisfiable."""
+    match = re.fullmatch(r"\s*bytes\s*=\s*([0-9]*)\s*-\s*([0-9]*)\s*", header or "", re.IGNORECASE)
+    if not match or match.group(1) == match.group(2) == "":
+        return None  # Absent, malformed or multi-range: RFC 9110 lets a server ignore it.
+    first, last = match.groups()
+    if first == "":
+        start, end = max(size - int(last), 0), size - 1
+        if int(last) == 0:
+            start = size
+    else:
+        start, end = int(first), min(int(last), size - 1) if last else size - 1
+        if last and int(last) < start:
+            return None
+    if start >= size:
+        raise HelperError(416, "range_not_satisfiable", "Requested range is outside the file.")
+    return start, end
+
+
+class AfcStreamResponse(Response):
+    """Streams a byte range straight from the phone and stops reading once the client goes away."""
+
+    def __init__(self, remote: RemoteFile, byte_range: Optional[tuple[int, int]], send_body: bool) -> None:
+        self.remote = remote
+        self.send_body = send_body
+        self.start, self.end = byte_range or (0, remote.size - 1)
+        self.background = None
+        self.status_code = 206 if byte_range else 200
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(self.end - self.start + 1),
+            "Content-Type": MEDIA_MIME.get(extension(remote.path), "application/octet-stream"),
+            "ETag": remote.etag,
+            # no-store keeps WebKit from writing the video to its own disk cache.
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if byte_range:
+            headers["Content-Range"] = f"bytes {self.start}-{self.end}/{remote.size}"
+        self.init_headers(headers)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        start_message = {"type": "http.response.start", "status": self.status_code, "headers": self.raw_headers}
+        if not self.send_body or self.end < self.start:
+            await send(start_message)
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        async def disconnected() -> None:
+            while (await receive())["type"] != "http.disconnect":
+                pass
+
+        watcher = asyncio.create_task(disconnected())
+        offset, chunk_size = self.start, FIRST_CHUNK
+        try:
+            # Read before committing to a status line, so an open failure is still a clean JSON error.
+            chunk = await self._read(chunk_size, offset)
+            await send(start_message)
+            while True:
+                offset += len(chunk)
+                more = offset <= self.end
+                await send({"type": "http.response.body", "body": chunk, "more_body": more})
+                if not more or watcher.done():
+                    return
+                chunk_size = min(chunk_size * 2, STREAM_CHUNK)
+                chunk = await self._read(chunk_size, offset)
+        finally:
+            watcher.cancel()
+            await self.remote.close()
+
+    async def _read(self, size: int, offset: int) -> bytes:
+        chunk = await self.remote.pread(min(size, self.end - offset + 1), offset)
+        if not chunk:
+            raise HelperError(502, "short_read", "The file changed on the iPhone while it was being read.")
+        return chunk
+
+
+# --------------------------------------------------------------------------------------------------
+# Thumbnails and probing
+# --------------------------------------------------------------------------------------------------
+
+
+def find_tool(name: str) -> str:
+    for candidate in (shutil.which(name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", f"/usr/bin/{name}"):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    raise HelperError(501, "tool_missing", f"{name} is not installed.")
+
+
+async def run_tool(*command: str, timeout: float) -> tuple[int, bytes, bytes]:
+    # ffmpeg honours http_proxy, which would route loopback URLs (and the token) through a proxy.
+    env = {key: value for key, value in os.environ.items() if key.lower() not in ("http_proxy", "all_proxy")}
+    process = await asyncio.create_subprocess_exec(
+        *command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+    )
+    try:
+        out, err = await asyncio.wait_for(process.communicate(), timeout)
+        return process.returncode or 0, out, err
+    except (asyncio.TimeoutError, TimeoutError) as exc:
+        raise HelperError(504, "tool_timeout", f"{os.path.basename(command[0])} timed out.") from exc
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+
+async def read_bytes(remote: RemoteFile, limit: Optional[int] = None) -> bytes:
+    size, data = min(remote.size, limit or remote.size), bytearray()
+    try:
+        while len(data) < size:
+            chunk = await remote.pread(min(PULL_CHUNK, size - len(data)), len(data))
+            if not chunk:
+                break
+            data += chunk
+        return bytes(data)
+    finally:
+        await remote.close()
+
+
+async def photo_dimensions(path: str) -> Optional[tuple[int, int]]:
+    """Display dimensions via sips. ffprobe reports a single 512px tile for HEIC, so it is not used."""
+    _, out, _ = await run_tool(
+        find_tool("sips"), "-g", "pixelWidth", "-g", "pixelHeight", "-g", "orientation", path, timeout=20
+    )
+    values = dict(re.findall(rb"(pixelWidth|pixelHeight|orientation): ([0-9]+)", out))
+    if not {b"pixelWidth", b"pixelHeight"} <= values.keys():
+        return None
+    width, height = int(values[b"pixelWidth"]), int(values[b"pixelHeight"])
+    return (height, width) if int(values.get(b"orientation", 1)) >= 5 else (width, height)
+
+
+async def photo_thumbnail(remote: RemoteFile) -> bytes:
+    with tempfile.TemporaryDirectory(prefix="mosaic-thumb-") as scratch:
+        source, target = f"{scratch}/in.{extension(remote.path)}", f"{scratch}/out.jpg"
+        Path(source).write_bytes(await read_bytes(remote))
+        dimensions = await photo_dimensions(source)
+        if dimensions:
+            size = str(min(THUMB_SIZE, max(dimensions)))  # sips would otherwise upscale small images.
+            await run_tool(
+                find_tool("sips"), "-s", "format", "jpeg", "-s", "formatOptions", "75", "-Z", size, source,
+                "--out", target, timeout=45,
+            )  # fmt: skip
+            if os.path.exists(target):
+                return Path(target).read_bytes()
+        # ffmpeg decodes only one tile of a HEIC, which would be a wrong picture rather than a fallback.
+        if extension(remote.path) != "heic":
+            code, out, _ = await run_tool(
+                find_tool("ffmpeg"), "-v", "error", "-i", source, "-frames:v", "1", "-vf",
+                f"scale=w='min({THUMB_SIZE},iw)':h=-2,format=yuvj420p", "-f", "image2pipe", "-vcodec", "mjpeg",
+                "pipe:1", timeout=30,
+            )  # fmt: skip
+            if code == 0 and out:
+                return out
+    raise HelperError(422, "undecodable", "This photo could not be decoded.")
+
+
+async def video_thumbnail(stream_url: str) -> bytes:
+    """ffmpeg seeks over HTTP Range, so only the index and one GOP ever cross the cable."""
+    for seek in ("00:00:01", "0"):  # Clips shorter than a second have no frame at 1s.
+        code, out, err = await run_tool(
+            find_tool("ffmpeg"), "-nostdin", "-v", "error", "-ss", seek, "-i", stream_url, "-map", "0:v:0",
+            "-frames:v", "1", "-vf", f"scale={THUMB_SIZE}:-2,format=yuvj420p", "-f", "image2pipe",
+            "-vcodec", "mjpeg", "pipe:1", timeout=30,
+        )  # fmt: skip
+        if code == 0 and out:
+            return out
+    log.warning("video thumbnail failed: %s", re.sub(r"token=[^&\s]+", "token=***", err.decode("utf-8", "replace")))
+    raise HelperError(422, "undecodable", "This video could not be decoded.")
+
+
+def orientation_of(width: int, height: int) -> str:
+    return "square" if width == height else "horizontal" if width > height else "vertical"
+
+
+def summarize_probe(raw: dict[str, Any]) -> dict[str, Any]:
+    streams = raw.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if video is None:
+        raise HelperError(422, "undecodable", "No video track was found.")
+    width, height = int(video.get("width", 0)), int(video.get("height", 0))
+    rotation = next((int(d["rotation"]) for d in video.get("side_data_list", []) if "rotation" in d), 0)
+    if abs(rotation) % 180 == 90:  # iPhones store portrait clips as rotated landscape.
+        width, height = height, width
+    result: dict[str, Any] = {
+        "width": width,
+        "height": height,
+        "codec": video.get("codec_name", ""),
+        "orientation": orientation_of(width, height),
+        "is4k": max(width, height) >= 3840,
+        "hasAudio": any(s.get("codec_type") == "audio" for s in streams),
+    }
+    duration = raw.get("format", {}).get("duration") or video.get("duration")
+    if duration:
+        result["durationSec"] = round(float(duration), 3)
+    numerator, _, denominator = (video.get("avg_frame_rate") or "0/0").partition("/")
+    if float(numerator) and float(denominator or 1):
+        result["fps"] = round(float(numerator) / float(denominator or 1), 2)
+    return result
+
+
+async def probe_video(stream_url: str) -> dict[str, Any]:
+    code, out, _ = await run_tool(
+        find_tool("ffprobe"), "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", stream_url,
+        timeout=30,
+    )  # fmt: skip
+    if code != 0:
+        raise HelperError(422, "undecodable", "This video could not be read.")
+    return summarize_probe(json.loads(out))
+
+
+async def probe_photo(remote: RemoteFile) -> dict[str, Any]:
+    ext = extension(remote.path)
+    with tempfile.TemporaryDirectory(prefix="mosaic-probe-") as scratch:
+        source = f"{scratch}/in.{ext}"
+        for limit in (PHOTO_HEADER_BYTES, None):  # The header is nearly always enough.
+            Path(source).write_bytes(await read_bytes(remote, limit))
+            if dimensions := await photo_dimensions(source):
+                width, height = dimensions
+                return {
+                    "width": width,
+                    "height": height,
+                    "codec": ext,
+                    "orientation": orientation_of(width, height),
+                    "is4k": False,
+                }
+    raise HelperError(422, "undecodable", "This photo could not be read.")
+
+
+# --------------------------------------------------------------------------------------------------
+# Approved copies onto this Mac
+# --------------------------------------------------------------------------------------------------
+
+
+class LocalCopy:
+    """An atomic, hashed write on THIS MAC, confined to a `selected_media/` directory."""
+
+    def __init__(self, dest: str) -> None:
+        self.path = Path(os.path.normpath(dest))
+        parents = [parent for parent in self.path.parents if parent.name == "selected_media"]
+        if not os.path.isabs(dest) or not parents:
+            raise HelperError(400, "invalid_destination", "dest must be an absolute path inside selected_media/.")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        root = parents[0].resolve()
+        if root.name != "selected_media" or not self.path.parent.resolve().is_relative_to(root):
+            raise HelperError(400, "invalid_destination", "dest escapes selected_media/ through a symlink.")
+        if self.path.is_symlink() or self.path.is_dir():
+            raise HelperError(400, "invalid_destination", "dest is not a regular file.")
+        self.part = self.path.with_name(f"{self.path.name}.{secrets.token_hex(4)}.part")
+        self.sha = hashlib.sha256()
+        self.size = 0
+        self._file = open(self.part, "xb")
+
+    def write(self, chunk: bytes) -> None:
+        self._file.write(chunk)
+        self.sha.update(chunk)
+        self.size += len(chunk)
+
+    def commit(self, expected_size: int) -> str:
+        self._file.flush()
+        os.fsync(self._file.fileno())
+        self._file.close()
+        if self.size != expected_size:
+            raise HelperError(502, "short_read", "The copy is incomplete; nothing was saved.")
+        with open(self.part, "rb") as written:
+            on_disk = hashlib.file_digest(written, "sha256").hexdigest()
+        if on_disk != self.sha.hexdigest():
+            raise HelperError(500, "checksum_mismatch", "The copy did not match the original; nothing was saved.")
+        os.replace(self.part, self.path)
+        return on_disk
+
+    def discard(self) -> None:
+        self._file.close()
+        self.part.unlink(missing_ok=True)
+
+
+async def pull(manager: DeviceManager, device_id: str, path: str, dest: str) -> dict[str, Any]:
+    remote = await RemoteFile(manager, device_id, clean_media_path(path)).stat()
+    try:
+        copy = LocalCopy(dest)
+    except OSError as exc:
+        raise HelperError(500, "local_write_failed", f"Could not write to selected_media/: {exc.strerror}") from exc
+    try:
+        if shutil.disk_usage(copy.path.parent).free < remote.size:
+            raise HelperError(507, "disk_full", "There is not enough free space on this Mac for that file.")
+        while copy.size < remote.size:
+            chunk = await remote.pread(min(PULL_CHUNK, remote.size - copy.size), copy.size)
+            if not chunk:
+                break
+            await asyncio.to_thread(copy.write, chunk)
+        sha256 = await asyncio.to_thread(copy.commit, remote.size)
+        return {"ok": True, "dest": str(copy.path), "sizeBytes": copy.size, "sha256": sha256}
+    except OSError as exc:
+        raise HelperError(500, "local_write_failed", f"Could not write to selected_media/: {exc.strerror}") from exc
+    finally:
+        copy.discard()
+        await remote.close()
+
+
+# --------------------------------------------------------------------------------------------------
+# HTTP server
+# --------------------------------------------------------------------------------------------------
+
+
+class TokenGuard:
+    """Rejects any request without the session token. Plain ASGI, so streaming is untouched."""
+
+    def __init__(self, app: Any, token: str) -> None:
+        self.app = app
+        self.token = token.encode()
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and not self._authorized(scope):
+            error = HelperError(401, "unauthorized", "Missing or invalid token.")
+            await JSONResponse(error.body(), status_code=401)(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+    def _authorized(self, scope: Any) -> bool:
+        offered = [value.encode() for value in parse_qs(scope["query_string"].decode("latin-1")).get("token", [])]
+        for name, value in scope["headers"]:
+            if name == b"authorization" and value[:7].lower() == b"bearer ":
+                offered.append(value[7:].strip())
+        return any(hmac.compare_digest(value, self.token) for value in offered)
+
+
+def create_app(manager: DeviceManager, port: int, token: str) -> Any:
+    photo_jobs, video_jobs, probe_jobs = asyncio.Semaphore(4), asyncio.Semaphore(3), asyncio.Semaphore(4)
+
+    def device_url(action: str, serial: str, path: str) -> str:
+        device = quote(bare_serial(serial), safe="")
+        return f"http://127.0.0.1:{port}/devices/{device}/{action}?path={quote(path, safe='')}&token={quote(token, safe='')}"
+
+    def with_urls(item: dict[str, Any]) -> dict[str, Any]:
+        serial, path = item["deviceId"], item["relativePath"]
+        return {**item, "thumbUrl": device_url("thumb", serial, path), "streamUrl": device_url("stream", serial, path)}
+
+    def truthy(request: Request, name: str) -> bool:
+        return request.query_params.get(name, "").lower() in ("1", "true", "yes")
+
+    def media_target(request: Request) -> tuple[str, str]:
+        path = clean_media_path(request.query_params.get("path", ""))
+        if extension(path) not in MEDIA_MIME:
+            raise HelperError(400, "unsupported_type", "That is not a supported photo or video.")
+        return request.path_params["serial"], path
+
+    async def health(_: Request) -> Response:
+        try:
+            attached: Optional[int] = len(await manager.attached())
+        except Exception:
+            attached = None
+        return JSONResponse(
+            {
+                "ok": True,
+                "service": "mosaic-iphone-afc",
+                "readOnly": True,
+                "port": port,
+                "pid": os.getpid(),
+                "usbmuxd": attached is not None,
+                "attachedDevices": attached or 0,
+                "warmSessions": len(manager.sessions),
+            }
+        )
+
+    async def devices(_: Request) -> Response:
+        return JSONResponse(await manager.list_devices())
+
+    async def folders(request: Request) -> Response:
+        tree = await manager.tree(request.path_params["serial"], truthy(request, "refresh"))
+        return JSONResponse([tree.to_node()])
+
+    async def media(request: Request) -> Response:
+        items = await manager.media(
+            request.path_params["serial"], request.query_params.get("folder"), truthy(request, "refresh")
+        )
+        return JSONResponse([with_urls(item) for item in items])
+
+    async def stream(request: Request) -> Response:
+        serial, path = media_target(request)
+        remote = await RemoteFile(manager, serial, path).stat()
+        header = request.headers.get("range")
+        if request.headers.get("if-range") not in (None, remote.etag):
+            header = None
+        try:
+            byte_range = parse_range(header, remote.size)
+        except HelperError as exc:
+            headers = {"Content-Range": f"bytes */{remote.size}", "Accept-Ranges": "bytes"}
+            return JSONResponse(exc.body(), status_code=416, headers=headers)
+        return AfcStreamResponse(remote, byte_range, send_body=request.method != "HEAD")
+
+    async def thumb(request: Request) -> Response:
+        serial, path = media_target(request)
+        if extension(path) in VIDEO_MIME:
+            async with video_jobs:
+                data = await video_thumbnail(device_url("stream", serial, path))
+        else:
+            remote = await RemoteFile(manager, serial, path).stat()
+            async with photo_jobs:
+                data = await photo_thumbnail(remote)
+        # Mosaic's own bounded LRU is the only place thumbnails may persist.
+        return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, no-store"})
+
+    async def probe(request: Request) -> Response:
+        serial, path = media_target(request)
+        remote = await RemoteFile(manager, serial, path).stat()
+        session = await manager.session(serial)
+        key = (path, remote.size)
+        if key not in session.probes:
+            async with probe_jobs:
+                is_video = extension(path) in VIDEO_MIME
+                session.probes[key] = (
+                    await probe_video(device_url("stream", serial, path)) if is_video else await probe_photo(remote)
+                )
+        return JSONResponse({"relativePath": path, "sizeBytes": remote.size, **session.probes[key]})
+
+    async def pull_file(request: Request) -> Response:
+        try:
+            body = await request.json()
+            path, dest = body["path"], body["dest"]
+            if not isinstance(path, str) or not isinstance(dest, str):
+                raise TypeError
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HelperError(400, "invalid_body", 'Expected JSON {"path": "DCIM/...", "dest": "/abs/..."}.') from exc
+        return JSONResponse(await pull(manager, request.path_params["serial"], path, dest))
+
+    async def on_error(_: Request, exc: Exception) -> Response:
+        assert isinstance(exc, HelperError)
+        return JSONResponse(exc.body(), status_code=exc.status)
+
+    app = Starlette(
+        routes=[
+            Route("/health", health),
+            Route("/devices", devices),
+            Route("/devices/{serial}/folders", folders),
+            Route("/devices/{serial}/media", media),
+            Route("/devices/{serial}/stream", stream, methods=["GET", "HEAD"]),
+            Route("/devices/{serial}/thumb", thumb),
+            Route("/devices/{serial}/probe", probe),
+            Route("/devices/{serial}/pull", pull_file, methods=["POST"]),
+        ],
+        exception_handlers={HelperError: on_error},
+    )
+    return TokenGuard(app, token)
+
+
+async def serve(port: int, token: str, include_network: bool) -> None:
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", port))
+    port = listener.getsockname()[1]
+    manager = DeviceManager(include_network, TOTALS_WAIT)
+    config = uvicorn.Config(
+        create_app(manager, port, token),
+        log_level="warning",
+        access_log=False,  # Request lines carry the token.
+        lifespan="off",
+        timeout_graceful_shutdown=2,
+    )
+    server = uvicorn.Server(config)
+    listener.listen(128)  # Connections queue from here on, so the ready line below is truthful.
+    ready = {"event": "ready", "baseUrl": f"http://127.0.0.1:{port}", "port": port, "token": token}
+    print(json.dumps(ready), flush=True)
+    try:
+        await server.serve(sockets=[listener])
+    finally:
+        await manager.close()
+
+
+# --------------------------------------------------------------------------------------------------
+# CLI
+# --------------------------------------------------------------------------------------------------
+
+
+async def run_command(args: argparse.Namespace) -> Any:
+    manager = DeviceManager(args.include_network)
+    try:
+        if args.command == "devices":
+            return await manager.list_devices()
+        if args.command == "folders":
+            return [(await manager.tree(args.serial)).to_node()]
+        if args.command == "media":
+            # There is no server behind these items, so there are no URLs to hand out.
+            return [{**item, "thumbUrl": "", "streamUrl": ""} for item in await manager.media(args.serial, args.folder)]
+        return await pull(manager, args.serial, args.remote_path, args.dest_path)
+    finally:
+        await manager.close()
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Read-only iPhone DCIM bridge for Mosaic.")
+    parser.add_argument("--serve", action="store_true", help="run the loopback HTTP server")
+    parser.add_argument("--port", type=int, default=0, help="loopback port (0 picks a free one)")
+    parser.add_argument("--token", default=os.environ.get("MOSAIC_HELPER_TOKEN"), help="session token")
+    parser.add_argument("--include-network", action="store_true", help="also use Wi-Fi paired devices")
+    commands = parser.add_subparsers(dest="command")
+    commands.add_parser("devices", help="list connected iPhones and iPads")
+    commands.add_parser("folders", help="print the DCIM folder tree").add_argument("serial")
+    media = commands.add_parser("media", help="list photos and videos")
+    media.add_argument("serial")
+    media.add_argument("--folder")
+    puller = commands.add_parser("pull", help="copy one file into selected_media/ with SHA-256")
+    puller.add_argument("serial")
+    puller.add_argument("remote_path")
+    puller.add_argument("dest_path")
+    return parser
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.WARNING, stream=sys.stderr, format="%(name)s: %(message)s")
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.serve:
+        with suppress(KeyboardInterrupt):
+            asyncio.run(serve(args.port, args.token or secrets.token_hex(24), args.include_network))
+        return 0
+    if not args.command:
+        parser.error("choose a command or pass --serve")
+    try:
+        print(json.dumps(asyncio.run(run_command(args)), indent=2, ensure_ascii=False))
+        return 0
+    except HelperError as exc:
+        print(json.dumps(exc.body(), indent=2, ensure_ascii=False))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
