@@ -1,0 +1,452 @@
+/*
+ * Additions for the shell, Welcome, Library and AI Picks. Colors come only from tokens.css.
+ *
+ * Components import this file, so it loads before app.css. Any rule that overrides an app.css
+ * class therefore needs higher specificity, which is why some selectors name two classes.
+ */
+
+/* ---------- Titlebar ---------- */
+
+.titlebar.titlebar-inset {
+  padding-left: 76px;
+}
+
+.menu-anchor {
+  position: relative;
+}
+
+/* Catches the click that closes a popover. */
+.popover-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-popover) - 1);
+  -webkit-app-region: no-drag;
+}
+
+.popover:focus-visible {
+  outline: none;
+}
+
+.popover.workspace-menu {
+  top: 34px;
+  left: 0;
+  width: 264px;
+  -webkit-app-region: no-drag;
+}
+
+.menu-heading {
+  padding: 6px 10px 4px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  line-height: 14px;
+}
+
+.menu-icon {
+  display: flex;
+  flex: none;
+  justify-content: center;
+  width: 14px;
+  color: var(--text-secondary);
+}
+
+/* ---------- Sidebar ---------- */
+
+.sidebar-heading.has-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 22px 4px 4px 10px;
+}
+
+.btn-icon.btn-icon-sm {
+  width: 24px;
+  height: 24px;
+}
+
+.nav-item.device-row[aria-expanded='true'] {
+  color: var(--text-primary);
+  font-weight: var(--weight-medium);
+}
+
+.device-tag {
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: 400;
+}
+
+.nav-item.add-folder {
+  color: var(--text-tertiary);
+  font-size: var(--text-md);
+}
+
+.nav-item.add-folder:hover {
+  color: var(--text-primary);
+}
+
+.folder-line {
+  position: relative;
+}
+
+.folder-line.has-children .folder-row {
+  padding-right: 28px;
+}
+
+.folder-toggle {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-xs);
+  color: var(--text-tertiary);
+}
+
+.folder-toggle:hover {
+  color: var(--text-primary);
+}
+
+.folder-toggle svg {
+  transition: transform var(--duration-base);
+}
+
+.folder-toggle[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------- Status bar ---------- */
+
+.statusbar .link-quiet {
+  gap: 6px;
+}
+
+.statusbar .agent-line {
+  gap: 10px;
+  max-width: 46vw;
+}
+
+/* ---------- Welcome ---------- */
+
+.welcome-tagline {
+  color: var(--text-secondary);
+  font-size: var(--text-lg);
+  line-height: 22px;
+}
+
+.disclosure.welcome-disclosure {
+  margin-top: 56px;
+}
+
+.scaffold-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 8px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 26px;
+}
+
+.recent-heading {
+  margin-bottom: 14px;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  font-weight: var(--weight-medium);
+}
+
+.recent-name {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-medium);
+}
+
+.recent-meta {
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+/* ---------- Library ---------- */
+
+.view-toolbar.library-toolbar {
+  height: 44px;
+  padding-left: 18px;
+}
+
+.library-toolbar .segmented {
+  flex: none;
+}
+
+.toolbar-count {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.breadcrumb {
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.breadcrumb b {
+  color: var(--text-primary);
+  font-weight: var(--weight-medium);
+}
+
+.toolbar-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.toolbar-actions > .segmented button {
+  width: 28px;
+  padding: 0;
+  justify-content: center;
+}
+
+.popover.library-filter {
+  top: 34px;
+  right: 0;
+}
+
+.notice-line {
+  flex: none;
+  padding: 0 var(--gutter) 10px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+/* Keeps the sticky list header and capsule below the toolbar popover. */
+.library-stage {
+  isolation: isolate;
+}
+
+.library-pane {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.media-tile svg.tile-mark {
+  stroke-width: 2.4;
+}
+
+.media-tile svg.tile-mark-pick {
+  fill: currentColor;
+  stroke-width: 1;
+}
+
+.has-inspector :is(.list-header, .list-row) {
+  grid-template-columns: minmax(0, 1fr) 56px 60px 66px 92px;
+  column-gap: 12px;
+}
+
+/* The inspector already has these actions, and the narrow status column has no room for them. */
+.has-inspector .row-actions {
+  display: none;
+}
+
+.drawer.quick-inspector {
+  width: 276px;
+}
+
+.inspector-thumb {
+  display: block;
+  flex: none;
+  width: 100%;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--surface-1);
+}
+
+.inspector-thumb img {
+  width: 100%;
+  height: 190px;
+  object-fit: contain;
+}
+
+.inspector-title {
+  font-size: 16px;
+  font-weight: var(--weight-semibold);
+  line-height: 22px;
+  overflow-wrap: anywhere;
+}
+
+.inspector-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  position: sticky;
+  bottom: 0;
+  margin: auto 0 -24px;
+  padding: 12px 0 24px;
+  background: var(--app-bg);
+}
+
+.inspector-actions > :first-child {
+  grid-column: 1 / -1;
+}
+
+.empty-icon {
+  color: var(--text-secondary);
+}
+
+.empty-icon svg.lucide {
+  stroke-width: 1.1;
+}
+
+.empty-actions {
+  display: flex;
+  gap: 10px;
+}
+
+/* ---------- AI Picks ---------- */
+
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pick-list.pick-list-calm {
+  width: 348px;
+}
+
+.pick-thumb {
+  position: relative;
+  flex: none;
+}
+
+.pick-thumb .tile-duration {
+  right: 5px;
+  bottom: 1px;
+  font-size: 10.5px;
+}
+
+.pick-mark {
+  display: flex;
+  flex: none;
+  justify-content: center;
+  width: 14px;
+  color: var(--text-secondary);
+}
+
+/* Sits over user media, so it uses the capsule glass. */
+.stage-message {
+  position: absolute;
+  bottom: 16px;
+  left: 50%;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 6px 14px;
+  border-radius: 16px;
+  background: var(--capsule-bg);
+  color: var(--capsule-fg);
+  font-size: var(--text-md);
+  text-align: center;
+  transform: translateX(-50%);
+}
+
+.mini-transport {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 12px;
+  padding-top: 8px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.mini-transport .timeline {
+  flex: 1;
+}
+
+.mini-player {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.pick-info.pick-info-stacked {
+  flex-direction: column;
+  gap: 14px;
+}
+
+.pick-heading {
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+}
+
+.pick-why {
+  max-width: 68ch;
+  max-height: 80px;
+  margin-top: 4px;
+  overflow-y: auto;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+
+.pick-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.pick-actions .input {
+  height: 30px;
+}
+
+.storyboard-section {
+  flex: none;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.storyboard-header {
+  display: flex;
+  justify-content: space-between;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.storyboard-section .storyboard {
+  padding: 10px 0 16px;
+  border-top: 0;
+}
+
+.storyboard-section .storyboard-beat {
+  max-width: 200px;
+  padding: 0 12px;
+}
+
+@media (max-width: 1120px) {
+  .pick-list.pick-list-calm {
+    width: 300px;
+  }
+
+  .drawer.quick-inspector {
+    width: 260px;
+  }
+
+  /* Date and size are in the inspector, so the file name gets their space. */
+  .has-inspector :is(.list-header, .list-row) {
+    grid-template-columns: minmax(0, 1fr) 60px 92px;
+  }
+
+  .has-inspector :is(.list-header, .list-row) > :is(:nth-child(2), :nth-child(4)) {
+    display: none;
+  }
+}
