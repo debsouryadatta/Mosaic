@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+    <key>NSExceptionDomains</key>
+    <dict>
+      <key>127.0.0.1</key>
+      <dict>
+        <key>NSExceptionAllowsInsecureHTTPLoads</key>
+        <true/>
+      </dict>
+    </dict>
+  </dict>
+  <key>NSRemovableVolumesUsageDescription</key>
+  <string>Mosaic reads photos and videos from external drives. It never writes to them.</string>
+  <key>NSDesktopFolderUsageDescription</key>
+  <string>Mosaic stores your project workspace in a folder you choose.</string>
+  <key>NSDocumentsFolderUsageDescription</key>
+  <string>Mosaic stores your project workspace in a folder you choose.</string>
+  <key>NSDownloadsFolderUsageDescription</key>
+  <string>Mosaic can read media from a folder you choose.</string>
+</dict>
+</plist>
