@@ -157,7 +157,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
   "workspacePath": "/Users/.../Mosaic/workspace",
   "totalLocalBytes": 1950000000,
   "thumbnailCache": {
-    "path": "/Users/.../Library/Caches/com.mosaic.app/thumbs",
+    "path": "/Users/.../Library/Caches/com.mosaic.desktop/thumbs",
     "bytes": 35861299,
     "capBytes": 157286400,
     "itemCount": 1240
@@ -239,6 +239,8 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 }
 ```
 
+`systemSummary.ramMb` is the resident memory (RSS) of the Mosaic process in MB, rounded to 1 decimal place (`24.0` if it cannot be read). WebKit renders the window in separate processes that are not included.
+
 ### `AppSettings`
 ```json
 {
@@ -279,6 +281,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 
 ## 4. Exact Tauri Events Emitted by Rust -> React
 - `devices:updated` (`Vec<DeviceInfo>`)
+- `media:updated` (`{ "deviceId": "iphone:..." }`) — background `ffprobe` finished for a device after `list_device_media` had already returned. React silently re-lists the media when it is the active device (`loadingMedia` stays `false`, the list on screen is kept). Listing again also starts the next batch of up to 500 clips, so a large library fills in while it stays open.
 - `selection:updated` (`SelectionFile`)
 - `status:updated` (`StatusFile`)
 - `outputs:updated` (`Vec<OutputFile>`)
@@ -296,10 +299,10 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 - `POST /api/clean-temp` → Wipes `temp_cache/` and updates `status.json` + emits `storage:updated`
 
 ## 6. iPhone AFC Read-Only Bridge (`scripts/iphone_afc_helper.py`)
-Runs under `/Users/debsouryadatta/.local/share/uv/tools/pymobiledevice3/bin/python` (resolved dynamically via `which pymobiledevice3` shebang, with fallback).
+Runs under `~/.local/share/uv/tools/pymobiledevice3/bin/python` (resolved dynamically via `which pymobiledevice3` shebang, with fallback).
 - Uses `pymobiledevice3==11.84.0` async API:
   - `await usbmux.list_devices()`
-  - `lockdown = await create_using_usbmux(serial=udid, autopair=False)` (gracefully reports `status: "locked"` on `PairingError` / `PasswordProtectedError` / `UserDeniedPairingError` / `InvalidHostIDError`)
+  - `lockdown = await create_using_usbmux(serial=udid, autopair=False)` (gracefully reports `status: "locked"` on `PairingError` / `PasswordRequiredError` / `UserDeniedPairingError` / `InvalidHostIDError`)
   - `afc = AfcService(lockdown); await afc.connect()`
   - **STRICTLY READ-ONLY:** Uses ONLY `listdir`, `stat`, `fopen(path, "r")`, `pread(handle, size, offset)`, `fclose(handle)`. ZERO write/unlink/rename methods exist in the script!
 - Supports both:
