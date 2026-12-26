@@ -197,6 +197,3 @@ export function listLocalCopies({
     order(a) === order(b) ? a.entry.name.localeCompare(b.entry.name) : order(a) - order(b),
   );
 }
-
-/** True when a media item plays from this Mac instead of a device. */
-export const isLocalCopy = (media: MediaItem) => media.streamUrl.includes('/local/file?');

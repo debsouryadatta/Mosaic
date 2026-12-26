@@ -1,9 +1,14 @@
 import { Check, ChevronLeft, ChevronRight, Info, Play } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatBytes, formatTimeRange, groupMediaByDate } from '../../lib/format';
-import { getMosaicStore, isApprovedPick, useMosaicStore } from '../../store/useMosaicStore';
+import {
+  getMosaicStore,
+  isApprovedPick,
+  isLocalCopy,
+  useMosaicStore,
+} from '../../store/useMosaicStore';
 import type { DeviceInfo, MediaItem, SelectionItem } from '../../types/mosaic';
-import { isLocalCopy, listLocalCopies } from '../common/actions';
+import { listLocalCopies } from '../common/actions';
 import { Stage, Transport, handlePlayerKey, isTyping, useVideoPlayer } from '../common/player';
 import { Disclosure, useModalFocus } from '../common/ui';
 import { STATUS_LABELS, approveAction, removeAction } from '../views/AiPicksView';
