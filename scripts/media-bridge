@@ -1,0 +1,1359 @@
+#!/usr/bin/env python3
+"""media-bridge: JSON command line for AI agents working in a Mosaic workspace.
+
+Reads photos and videos from phones, cameras and drives READ-ONLY, and writes only inside the
+workspace: temp_cache/, selected_media/, selection.json and status.json. Every command prints one
+JSON document to stdout; failures print {"ok": false, "error", "message"} and exit non-zero.
+
+It talks to the running Mosaic app when there is one (--url, MOSAIC_BRIDGE_URL, or
+<workspace>/.mosaic-bridge.json) and otherwise reads devices directly. Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import fcntl
+import hashlib
+import json
+import math
+import os
+import plistlib
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+HELPER_PYTHON_FALLBACK = "/Users/debsouryadatta/.local/share/uv/tools/pymobiledevice3/bin/python"
+ADB_FALLBACK = "/Users/debsouryadatta/Library/Android/sdk/platform-tools/adb"
+
+VIDEO_MIME = {"mov": "video/quicktime", "mp4": "video/mp4", "m4v": "video/x-m4v"}
+PHOTO_MIME = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "heic": "image/heic",
+    "png": "image/png",
+    "webp": "image/webp",
+    "dng": "image/x-adobe-dng",
+}
+MEDIA_MIME = {**VIDEO_MIME, **PHOTO_MIME}
+
+AGENT_STATES = ("idle", "analyzing", "pulling", "rendering", "cleaning", "completed", "error")
+USER_STATUSES = ("approved", "added_by_user", "removed_by_user")  # Only the user, in Mosaic, sets these.
+PULLABLE = ("approved", "added_by_user")
+
+COPY_CHUNK = 1024 * 1024
+PHOTO_HEADER_BYTES = 512 * 1024
+MIN_COVERAGE_FPS = 0.2  # One frame per 5s; anything sparser cannot honestly count as "scanned".
+DENSE_FPS = 1.0
+
+
+class BridgeError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def note(message):
+    print(f"media-bridge: {message}", file=sys.stderr)
+
+
+def redact(text):
+    return re.sub(r"token=[^&\s'\"]+", "token=***", text)
+
+
+def now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def iso_from_timestamp(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def extension(path):
+    return os.path.splitext(path)[1].lstrip(".").lower()
+
+
+def media_id(device_id, path):
+    """Same formula as iphone_afc_helper.py."""
+    return hashlib.sha256(f"{device_id}\n{path}".encode()).hexdigest()[:24]
+
+
+def clean_relative_path(path):
+    parts = [part for part in str(path).split("/") if part]
+    if not parts or str(path).startswith("/") or any(part in (".", "..") or "\0" in part for part in parts):
+        raise BridgeError("invalid_path", f"Expected a device-relative path such as DCIM/102APPLE/IMG_0001.MOV: {path}")
+    return "/".join(parts)
+
+
+def media_item(device_id, path, size, created, modified):
+    ext = extension(path)
+    return {
+        "id": media_id(device_id, path),
+        "deviceId": device_id,
+        "relativePath": path,
+        "folderPath": os.path.dirname(path),
+        "filename": os.path.basename(path),
+        "kind": "video" if ext in VIDEO_MIME else "photo",
+        "ext": ext,
+        "mimeType": MEDIA_MIME[ext],
+        "sizeBytes": size,
+        "createdAt": iso_from_timestamp(created),
+        "modifiedAt": iso_from_timestamp(modified),
+    }
+
+
+def folder_tree(items, root_name):
+    """Build FolderNodes from a flat item list. Counts include subfolders."""
+    root = {"name": root_name, "path": "", "itemCount": 0, "children": []}
+    index = {"": root}
+    for item in items:
+        path, node = "", root
+        node["itemCount"] += 1
+        for part in filter(None, item["folderPath"].split("/")):
+            path = f"{path}/{part}".lstrip("/")
+            if path not in index:
+                index[path] = {"name": part, "path": path, "itemCount": 0, "children": []}
+                node["children"].append(index[path])
+            node = index[path]
+            node["itemCount"] += 1
+    return root["children"] if root["children"] else [root]
+
+
+# ---- External tools --------------------------------------------------------------------------------
+
+
+def find_tool(name, *fallbacks):
+    for candidate in (shutil.which(name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", *fallbacks):
+        if candidate and os.access(candidate, os.X_OK):
+            return candidate
+    hint = " (try: brew install ffmpeg)" if name.startswith("ff") else ""
+    raise BridgeError("tool_missing", f"{name} is not installed{hint}.")
+
+
+def tool_env():
+    # ffmpeg honours http_proxy, which would send loopback URLs (and tokens) through a proxy.
+    return {key: value for key, value in os.environ.items() if key.lower() not in ("http_proxy", "all_proxy")}
+
+
+def run_tool(*command, timeout=None):
+    try:
+        return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=tool_env())
+    except subprocess.TimeoutExpired as exc:
+        raise BridgeError("tool_timeout", f"{os.path.basename(command[0])} timed out.") from exc
+
+
+def tool_error(result):
+    lines = redact(result.stderr.decode("utf-8", "replace")).strip().splitlines()
+    return " / ".join(lines[:2]) if lines else f"exit code {result.returncode}"  # ffmpeg names the cause first.
+
+
+def http_input_options(source):
+    return ["-rw_timeout", "30000000"] if source.startswith("http://") else []
+
+
+# ---- HTTP ------------------------------------------------------------------------------------------
+
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def http_open(url, token=None, headers=None, timeout=30):
+    request = urllib.request.Request(url, headers=headers or {})
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        return _opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")
+        try:
+            detail = json.loads(body)
+            raise BridgeError(str(detail.get("error", f"http_{exc.code}")), str(detail.get("message", body))) from exc
+        except (ValueError, AttributeError):
+            raise BridgeError(f"http_{exc.code}", redact(body.strip()) or f"HTTP {exc.code}") from exc
+    except OSError as exc:
+        raise BridgeError("bridge_unreachable", f"Could not reach the Mosaic bridge: {redact(str(exc))}") from exc
+
+
+def http_json(url, token, timeout=120):
+    with http_open(url, token, timeout=timeout) as response:
+        return json.loads(response.read())
+
+
+# ---- Sources: where media is read from (always read-only) ------------------------------------------
+
+
+class MosaicApp:
+    """The running Mosaic app's loopback server."""
+
+    def __init__(self, base_url, token):
+        self.base = base_url.rstrip("/")
+        self.token = token
+
+    def devices(self):
+        return http_json(f"{self.base}/api/devices", self.token)
+
+    def folders(self, device_id):
+        return http_json(f"{self.base}/api/devices/{quote(device_id, safe='')}/folders", self.token)
+
+    def media(self, device_id, folder=None):
+        query = f"?folder={quote(folder, safe='')}" if folder else ""
+        return http_json(f"{self.base}/api/devices/{quote(device_id, safe='')}/media{query}", self.token)
+
+    def locate(self, device_id, path):
+        return f"{self.base}/media/{quote(device_id, safe='')}/{quote(path)}?token={quote(self.token, safe='')}"
+
+
+class IPhones:
+    """Runs iphone_afc_helper.py as a private child server for the lifetime of this command."""
+
+    def __init__(self):
+        self._base = None
+        self._token = secrets.token_hex(24)
+
+    def _start(self):
+        if self._base:
+            return self._base
+        helper = os.environ.get("MOSAIC_AFC_HELPER") or str(Path(__file__).resolve().parent / "iphone_afc_helper.py")
+        if not os.path.exists(helper):
+            raise BridgeError("helper_missing", f"iphone_afc_helper.py was not found at {helper}.")
+        # The helper re-execs itself under the right interpreter if this one lacks pymobiledevice3.
+        python = HELPER_PYTHON_FALLBACK if os.access(HELPER_PYTHON_FALLBACK, os.X_OK) else sys.executable
+        process = subprocess.Popen(
+            [python, helper, "--serve", "--port", "0"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            env={**os.environ, "MOSAIC_HELPER_TOKEN": self._token},
+        )
+        atexit.register(self._stop, process)
+        startup_limit = threading.Timer(20, process.kill)
+        startup_limit.start()
+        line = process.stdout.readline()
+        startup_limit.cancel()
+        try:
+            self._base = json.loads(line)["baseUrl"]
+        except (ValueError, KeyError) as exc:
+            raise BridgeError("helper_failed", "The iPhone helper did not start; see stderr for details.") from exc
+        return self._base
+
+    @staticmethod
+    def _stop(process):
+        process.terminate()
+        try:
+            process.wait(5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+    def _url(self, device_id, action):
+        return f"{self._start()}/devices/{quote(device_id[len('iphone:'):], safe='')}/{action}"
+
+    def devices(self):
+        return http_json(f"{self._start()}/devices", self._token)
+
+    def folders(self, device_id):
+        return http_json(self._url(device_id, "folders"), self._token)
+
+    def media(self, device_id, folder=None):
+        query = f"?folder={quote(folder, safe='')}" if folder else ""
+        items = http_json(self._url(device_id, "media") + query, self._token)
+        for item in items:  # These URLs die with this process, so do not hand them out.
+            item.pop("thumbUrl", None)
+            item.pop("streamUrl", None)
+        return items
+
+    def locate(self, device_id, path):
+        return f"{self._url(device_id, 'stream')}?path={quote(path, safe='')}&token={self._token}"
+
+
+class LocalFolders:
+    """External drives and cards (`volume:<name>`) and plain folders (`local:</abs/path>`)."""
+
+    def devices(self):
+        found = []
+        for entry in sorted(os.scandir("/Volumes"), key=lambda e: e.name):
+            if entry.is_symlink() or not entry.is_dir() or not self._is_external(entry.path):
+                continue
+            device_id = f"volume:{entry.name}"
+            items = self.media(device_id)
+            found.append(
+                {
+                    "id": device_id,
+                    "name": entry.name,
+                    "kind": "volume",
+                    "protocol": "macOS Volume",
+                    "status": "ready",
+                    "mountPath": entry.path,
+                    "itemCount": len(items),
+                    "totalBytes": sum(item["sizeBytes"] for item in items),
+                    "readOnly": True,
+                }
+            )
+        return found
+
+    @staticmethod
+    def _is_external(path):
+        result = run_tool("/usr/sbin/diskutil", "info", "-plist", path, timeout=15)
+        try:
+            info = plistlib.loads(result.stdout)
+        except Exception:
+            return False
+        if result.returncode != 0 or info.get("BusProtocol") == "Disk Image":
+            return False
+        return not info.get("Internal", True) or bool(info.get("RemovableMedia"))
+
+    @staticmethod
+    def _root(device_id):
+        kind, _, value = device_id.partition(":")
+        if kind == "volume":
+            if not value or "/" in value or value in (".", ".."):
+                raise BridgeError("unknown_device", f"Unknown volume: {device_id}")
+            root = Path("/Volumes") / value
+        else:
+            root = Path(value)
+        if not root.is_absolute() or not root.is_dir():
+            raise BridgeError("disconnected", f"{root} is not available.")
+        return root
+
+    def folders(self, device_id):
+        return folder_tree(self.media(device_id), self._root(device_id).name)
+
+    def media(self, device_id, folder=None):
+        root = self._root(device_id)
+        start = root / clean_relative_path(folder) if folder else root
+        items = []
+        for directory, names, files in os.walk(start):
+            names[:] = sorted(name for name in names if not name.startswith("."))
+            for name in files:
+                full = os.path.join(directory, name)
+                if name.startswith(".") or extension(name) not in MEDIA_MIME or os.path.islink(full):
+                    continue
+                try:
+                    stat = os.stat(full)
+                except OSError:
+                    continue
+                created = getattr(stat, "st_birthtime", stat.st_mtime)
+                items.append(media_item(device_id, os.path.relpath(full, root), stat.st_size, created, stat.st_mtime))
+        return sorted(items, key=lambda item: (item["createdAt"], item["relativePath"]), reverse=True)
+
+    def locate(self, device_id, path):
+        root = self._root(device_id).resolve()
+        full = (root / path).resolve()
+        if root not in full.parents or not full.is_file():
+            raise BridgeError("not_found", f"{path} is not on {device_id}.")
+        return str(full)
+
+
+class AndroidPhones:
+    """Android over ADB. Only `find`, `stat` and `dd if=` ever run on the phone."""
+
+    ROOT = "/sdcard"
+    FOLDERS = ("DCIM", "Movies")  # The same scope as the Mosaic app.
+
+    def __init__(self):
+        self._proxy = None
+
+    @staticmethod
+    def _adb():
+        return find_tool("adb", ADB_FALLBACK)
+
+    def _shell(self, serial, command):
+        result = run_tool(self._adb(), "-s", serial, "shell", command, timeout=120)
+        if result.returncode != 0 and not result.stdout:
+            raise BridgeError("adb_error", tool_error(result))
+        return result.stdout.decode("utf-8", "replace")
+
+    def devices(self):
+        result = run_tool(self._adb(), "devices", "-l", timeout=20)
+        found = []
+        for line in result.stdout.decode("utf-8", "replace").splitlines()[1:]:
+            fields = line.split()
+            if len(fields) < 2:
+                continue
+            serial, state = fields[:2]
+            model = next((f[6:].replace("_", " ") for f in fields if f.startswith("model:")), "Android phone")
+            info = {
+                "id": f"adb:{serial}",
+                "name": model,
+                "kind": "android_adb",
+                "protocol": "ADB",
+                "status": "ready",
+                "mountPath": f"{self.ROOT}/DCIM",
+                "itemCount": 0,
+                "totalBytes": 0,
+                "readOnly": True,
+            }
+            if state == "device":
+                items = self.media(info["id"])
+                info.update(itemCount=len(items), totalBytes=sum(item["sizeBytes"] for item in items))
+            elif state == "unauthorized":
+                info.update(status="locked", statusMessage="Unlock the phone and allow USB debugging.")
+            else:
+                info.update(status="disconnected", statusMessage=f"ADB reports this phone as {state}.")
+            found.append(info)
+        return found
+
+    def folders(self, device_id):
+        return folder_tree(self.media(device_id), "DCIM")
+
+    def media(self, device_id, folder=None):
+        folders = [clean_relative_path(folder)] if folder else self.FOLDERS
+        targets = " ".join(shlex.quote(f"{self.ROOT}/{name}") for name in folders)
+        listing = self._shell(
+            device_id[len("adb:") :],
+            f"find {targets} -type f ! -path '*/.*' -exec stat -c '%s|%Y|%n' {{}} +",
+        )
+        items = []
+        for line in listing.splitlines():
+            size, _, rest = line.partition("|")
+            modified, _, full = rest.partition("|")
+            if size.isdigit() and modified.isdigit() and extension(full) in MEDIA_MIME:
+                path = full[len(self.ROOT) + 1 :]
+                items.append(media_item(device_id, path, int(size), int(modified), int(modified)))
+        return sorted(items, key=lambda item: (item["createdAt"], item["relativePath"]), reverse=True)
+
+    def size(self, serial, path):
+        text = self._shell(serial, f"stat -c %s {shlex.quote(f'{self.ROOT}/{path}')}").strip()
+        if not text.isdigit():
+            raise BridgeError("not_found", f"{path} is not on that phone.")
+        return int(text)
+
+    def read(self, serial, path, start):
+        """A process whose stdout is the file from `start` rounded down to 1 MB, plus the bytes to skip."""
+        block = 1024 * 1024
+        command = f"dd if={shlex.quote(f'{self.ROOT}/{path}')} bs={block} skip={start // block} 2>/dev/null"
+        process = subprocess.Popen(
+            [self._adb(), "-s", serial, "exec-out", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
+        )
+        return process, start % block
+
+    def locate(self, device_id, path):
+        if self._proxy is None:
+            self._proxy = AdbRangeProxy(self)
+        return self._proxy.url(device_id[len("adb:") :], path)
+
+
+class AdbRangeProxy:
+    """Loopback HTTP Range server, so ffmpeg can seek inside a file on the phone without copying it."""
+
+    def __init__(self, phones):
+        secret = secrets.token_hex(24)
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_HEAD(self):
+                self._serve(send_body=False)
+
+            def do_GET(self):
+                self._serve(send_body=True)
+
+            def _serve(self, send_body):
+                query = parse_qs(urlsplit(self.path).query)
+                if not secrets.compare_digest(query.get("token", [""])[0], secret):
+                    return self._fail(401)
+                serial, path = query["serial"][0], query["path"][0]
+                try:
+                    size = phones.size(serial, path)
+                except BridgeError:
+                    return self._fail(404)
+                match = re.fullmatch(r"bytes=([0-9]*)-([0-9]*)", self.headers.get("Range", ""))
+                start, end, status = 0, size - 1, 200
+                if match and match.group(1):
+                    start, status = int(match.group(1)), 206
+                    end = min(int(match.group(2)), end) if match.group(2) else end
+                elif match and match.group(2):
+                    start, status = max(size - int(match.group(2)), 0), 206
+                if status == 206 and (start >= size or end < start):
+                    return self._fail(416)
+                self.send_response(status)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Type", MEDIA_MIME.get(extension(path), "application/octet-stream"))
+                self.send_header("Content-Length", str(end - start + 1))
+                if status == 206:
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                if send_body:
+                    self._copy(serial, path, start, end - start + 1)
+
+            def _copy(self, serial, path, start, remaining):
+                process, skip = phones.read(serial, path, start)
+                try:
+                    process.stdout.read(skip)
+                    while remaining:
+                        chunk = process.stdout.read(min(256 * 1024, remaining))
+                        if not chunk:
+                            self.close_connection = True
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                except OSError:
+                    self.close_connection = True  # ffmpeg closed this range to seek elsewhere.
+                finally:
+                    process.kill()
+                    process.stdout.close()
+                    process.wait()
+
+            def _fail(self, status):
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        self._secret = secret
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+
+    def url(self, serial, path):
+        query = f"serial={quote(serial, safe='')}&path={quote(path, safe='')}&token={self._secret}"
+        return f"http://127.0.0.1:{self._server.server_address[1]}/?{query}"
+
+
+class Direct:
+    """Reads devices without the Mosaic app."""
+
+    def __init__(self):
+        iphones, folders, androids = IPhones(), LocalFolders(), AndroidPhones()
+        self.by_prefix = {"iphone": iphones, "volume": folders, "local": folders, "adb": androids}
+
+    def devices(self):
+        found = []
+        for prefix in ("iphone", "volume", "adb"):
+            try:
+                found += self.by_prefix[prefix].devices()
+            except (BridgeError, OSError) as exc:
+                note(f"skipping {prefix} devices: {exc}")
+        return found
+
+    def _source(self, device_id):
+        source = self.by_prefix.get(device_id.partition(":")[0])
+        if source is None or ":" not in device_id:
+            raise BridgeError("unknown_device", f"Unknown device id {device_id!r}. Run `media-bridge devices`.")
+        return source
+
+    def folders(self, device_id):
+        return self._source(device_id).folders(device_id)
+
+    def media(self, device_id, folder=None):
+        return self._source(device_id).media(device_id, folder)
+
+    def locate(self, device_id, path):
+        return self._source(device_id).locate(device_id, path)
+
+
+def connect(args):
+    """Prefer the running Mosaic app; fall back to reading devices directly."""
+    explicit = args.url or os.environ.get("MOSAIC_BRIDGE_URL")
+    token = args.token or os.environ.get("MOSAIC_BRIDGE_TOKEN")
+    url = explicit
+    if not url:
+        workspace = guess_workspace(args)
+        try:
+            info = json.loads((workspace / ".mosaic-bridge.json").read_text()) if workspace else {}
+            url, token = info.get("baseUrl"), info.get("token")
+        except (OSError, ValueError, AttributeError):
+            url = None
+    if not url:
+        return Direct()
+    parts = urlsplit(url)
+    token = token or parse_qs(parts.query).get("token", [""])[0]
+    # The token must never leave this Mac, whatever a workspace file claims.
+    if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise BridgeError("invalid_bridge_url", "The Mosaic bridge URL must be http://127.0.0.1:<port>.")
+    app = MosaicApp(f"http://{parts.netloc}", token)
+    try:
+        if http_json(f"{app.base}/health", token, timeout=2).get("ok"):
+            return app
+        raise BridgeError("bridge_unhealthy", "The Mosaic bridge reported a problem.")
+    except (BridgeError, ValueError, AttributeError) as exc:
+        if args.url:
+            raise BridgeError("bridge_unreachable", f"No Mosaic bridge answered at {parts.netloc}: {exc}") from exc
+        note(f"Mosaic is not available ({exc}); reading devices directly.")
+        return Direct()
+
+
+# ---- Workspace state -------------------------------------------------------------------------------
+
+
+def guess_workspace(args):
+    explicit = getattr(args, "workspace", None) or os.environ.get("MOSAIC_WORKSPACE")
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    here = Path.cwd().resolve()
+    markers = (".mosaic-bridge.json", "selection.json")
+    return next((p for p in (here, *here.parents) if any((p / marker).is_file() for marker in markers)), None)
+
+
+class Workspace:
+    def __init__(self, root):
+        if root is None:
+            raise BridgeError("no_workspace", "Pass --workspace <dir>.")
+        if not root.is_dir():
+            raise BridgeError("no_workspace", f"{root} is not a directory.")
+        if "DCIM" in root.parts:
+            raise BridgeError("invalid_workspace", "A workspace cannot live inside a device's DCIM folder.")
+        self.root = root
+
+    def folder(self, name):
+        """A real directory inside the workspace; a symlink could redirect writes onto a device."""
+        path = self.root / name
+        if path.resolve() != path:
+            raise BridgeError("invalid_workspace", f"{path} is a symlink; refusing to write through it.")
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @contextmanager
+    def locked(self):
+        """Serialises concurrent media-bridge commands that update the same JSON files."""
+        with open(self.root / ".mosaic-state.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def write_json(self, name, data):
+        handle, temporary = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=self.root)
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as file:
+                json.dump(data, file, indent=2, ensure_ascii=False)
+                file.write("\n")
+                file.flush()
+                os.fsync(file.fileno())
+            os.chmod(temporary, 0o644)
+            os.replace(temporary, self.root / name)
+        except BaseException:
+            os.unlink(temporary)
+            raise
+
+    def read_status(self):
+        status = {
+            "state": "idle", "agentName": "", "phase": "", "message": "", "currentClip": None, "processedClips": 0,
+            "totalClips": 0, "progressPercent": 0, "coveragePercent": 0, "skippedSegments": 0, "tempCacheBytes": 0,
+            "tempClearedAt": None, "updatedAt": now_iso(), "coverage": [], "recentLogs": [],
+        }  # fmt: skip
+        try:
+            stored = json.loads((self.root / "status.json").read_text("utf-8"))
+            status.update({key: value for key, value in stored.items() if value is not None})
+        except FileNotFoundError:
+            pass
+        except (ValueError, AttributeError):
+            note("status.json was unreadable; starting a fresh one.")
+        return status
+
+    def update_status(self, change, command=None):
+        with self.locked():
+            status = self.read_status()
+            change(status)
+            entries, total = status["coverage"], status["totalClips"]
+            tracked = max(total, len(entries))
+            if entries:
+                weights = [max(entry.get("durationSec") or 0, 1) for entry in entries]
+                scanned = sum(w * (entry.get("percentScanned") or 0) for w, entry in zip(weights, entries)) / sum(weights)
+                status["coveragePercent"] = floor1(scanned * len(entries) / tracked)
+            else:
+                status["coveragePercent"] = 0
+            status["skippedSegments"] = sum(len(gaps(entry)) for entry in entries) + tracked - len(entries)
+            status["progressPercent"] = round(100 * status["processedClips"] / total) if total else 0
+            status["tempCacheBytes"] = measure(self.root / "temp_cache")[0]
+            status["updatedAt"] = now_iso()
+            if command:
+                log = {"time": datetime.now().strftime("%H:%M:%S"), "command": command}
+                status["recentLogs"] = [*status["recentLogs"], log][-50:]
+            self.write_json("status.json", status)
+            return status
+
+    def read_selection(self):
+        try:
+            selection = json.loads((self.root / "selection.json").read_text("utf-8"))
+            if not isinstance(selection["items"], list):
+                raise TypeError
+            return selection
+        except FileNotFoundError:
+            return {"version": 1, "items": []}
+        except (ValueError, KeyError, TypeError) as exc:
+            # Never guess here: overwriting this file could discard the user's approvals.
+            raise BridgeError("corrupt_selection", "selection.json is not valid; fix or remove it first.") from exc
+
+    def write_selection(self, selection, status=None):
+        status = status or self.read_status()
+        self.write_json(
+            "selection.json",
+            {
+                "version": 1,
+                "updatedAt": now_iso(),
+                "updatedBy": "agent",
+                "coveragePercent": status["coveragePercent"],
+                "skippedSegments": status["skippedSegments"],
+                "items": selection["items"],
+            },
+        )
+
+    def claim(self, bucket, stem, device_id, path):
+        """Name for a clip's temp files. IMG_0001.HEIC and IMG_0001.MOV must not share one folder."""
+        source, registry = f"{device_id}|{path}", self.folder("temp_cache") / ".sources.json"
+        with self.locked():
+            try:
+                owners = json.loads(registry.read_text("utf-8"))
+            except (OSError, ValueError):
+                owners = {}
+            name = stem
+            if owners.get(f"{bucket}/{name}", source) != source:
+                name = f"{stem}__{media_id(device_id, path)[:6]}"
+            owners[f"{bucket}/{name}"] = source
+            registry.write_text(json.dumps(owners), "utf-8")
+        return name
+
+
+def measure(path):
+    """(bytes, file count) without following symlinks."""
+    total = count = 0
+    for directory, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(directory, name)).st_size
+                count += 1
+            except OSError:
+                pass
+    return total, count
+
+
+# ---- Coverage --------------------------------------------------------------------------------------
+
+
+def floor1(value):
+    """Round down, so 99.96% never displays as complete."""
+    return math.floor(value * 10 + 1e-6) / 10
+
+
+def merge_ranges(ranges):
+    merged = []
+    for start, end in sorted(ranges):
+        if merged and start <= merged[-1][1] + 0.05:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def scanned_ranges(entry):
+    if "scannedRanges" in entry:
+        return entry["scannedRanges"]
+    # The app may have rewritten status.json without our extra field; keep only what is certain.
+    return [[0, entry["durationSec"]]] if entry.get("percentScanned", 0) >= 100 else []
+
+
+def gaps(entry):
+    duration, cursor, found = entry.get("durationSec") or 0, 0.0, []
+    if not duration:
+        return [] if entry.get("percentScanned", 0) >= 100 else [[0, 0]]
+    for start, end in merge_ranges(scanned_ranges(entry)):
+        if start - cursor > 0.25:
+            found.append([round(cursor, 2), round(start, 2)])
+        cursor = max(cursor, end)
+    if duration - cursor > 0.25:
+        found.append([round(cursor, 2), round(duration, 2)])
+    return found
+
+
+def coverage_entry(status, device_id, path, duration):
+    filename = os.path.basename(path)
+    for entry in status["coverage"]:
+        if entry.get("filename") == filename and entry.get("relativePath", path) == path:
+            if entry.get("deviceId", device_id) == device_id:
+                break
+    else:
+        entry = {"filename": filename, "percentScanned": 0, "keyframes": False, "audioWav": False, "reinspectedRanges": []}
+        status["coverage"].append(entry)
+    entry["scannedRanges"] = scanned_ranges(entry)
+    entry.update(deviceId=device_id, relativePath=path, durationSec=duration)
+    return entry
+
+
+def clock(seconds):
+    return f"{int(seconds) // 60:02d}:{int(seconds) % 60:02d}"
+
+
+# ---- Inspecting media ------------------------------------------------------------------------------
+
+
+def orientation_of(width, height):
+    return "square" if width == height else "horizontal" if width > height else "vertical"
+
+
+def probe_video(source):
+    result = run_tool(
+        find_tool("ffprobe"), "-v", "error", *http_input_options(source), "-print_format", "json", "-show_format",
+        "-show_streams", source, timeout=90,
+    )  # fmt: skip
+    if result.returncode != 0:
+        raise BridgeError("unreadable_media", f"ffprobe could not read the clip: {tool_error(result)}")
+    raw = json.loads(result.stdout)
+    streams = raw.get("streams", [])
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if video is None:
+        raise BridgeError("unreadable_media", "The file has no video track.")
+    width, height = int(video.get("width", 0)), int(video.get("height", 0))
+    rotation = next((int(d["rotation"]) for d in video.get("side_data_list", []) if "rotation" in d), 0)
+    if abs(rotation) % 180 == 90:  # Phones store portrait clips as rotated landscape.
+        width, height = height, width
+    top, _, bottom = (video.get("avg_frame_rate") or "0/0").partition("/")
+    fps = float(top) / float(bottom) if float(top) and float(bottom or 0) else 0
+    return {
+        "durationSec": round(float(raw.get("format", {}).get("duration") or video.get("duration") or 0), 3),
+        "width": width,
+        "height": height,
+        "fps": round(fps, 2),
+        "codec": video.get("codec_name", ""),
+        "orientation": orientation_of(width, height),
+        "is4k": max(width, height) >= 3840,
+        "hasAudio": any(s.get("codec_type") == "audio" for s in streams),
+    }
+
+
+@contextmanager
+def photo_on_disk(source, limit=None):
+    """sips needs a real file; remote photos get a scratch copy that is gone when the block ends."""
+    if not source.startswith("http://"):
+        yield source
+        return
+    with tempfile.TemporaryDirectory(prefix="mosaic-photo-") as scratch:
+        name = unquote(urlsplit(source).path) if "path=" not in source else parse_qs(urlsplit(source).query)["path"][0]
+        target = Path(scratch) / f"photo.{extension(name)}"
+        headers = {"Range": f"bytes=0-{limit - 1}"} if limit else {}
+        with http_open(source, headers=headers) as response, open(target, "wb") as file:
+            shutil.copyfileobj(response, file, COPY_CHUNK)
+        yield str(target)
+
+
+def probe_photo(source, ext):
+    for limit in (PHOTO_HEADER_BYTES, None):
+        with photo_on_disk(source, limit) as path:
+            result = run_tool("/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "orientation", path, timeout=30)
+        values = dict(re.findall(rb"(pixelWidth|pixelHeight|orientation): ([0-9]+)", result.stdout))
+        if b"pixelWidth" in values and b"pixelHeight" in values:
+            width, height = int(values[b"pixelWidth"]), int(values[b"pixelHeight"])
+            if int(values.get(b"orientation", 1)) >= 5:
+                width, height = height, width
+            return {
+                "width": width, "height": height, "codec": ext, "orientation": orientation_of(width, height),
+                "is4k": False,
+            }  # fmt: skip
+    raise BridgeError("unreadable_media", "The photo could not be read.")
+
+
+def media_path(args):
+    path = clean_relative_path(args.path)
+    if extension(path) not in MEDIA_MIME:
+        raise BridgeError("unsupported_type", f"{path} is not a supported photo or video.")
+    return path
+
+
+# ---- Commands --------------------------------------------------------------------------------------
+
+
+def cmd_devices(args):
+    return connect(args).devices()
+
+
+def cmd_folders(args):
+    return connect(args).folders(args.device)
+
+
+def cmd_list(args):
+    folder = clean_relative_path(args.folder) if args.folder else None
+    items = connect(args).media(args.device, folder)
+    if folder:
+        items = [i for i in items if i["folderPath"] == folder or i["folderPath"].startswith(folder + "/")]
+    if args.kind:
+        items = [i for i in items if i["kind"] == args.kind]
+    return items[args.offset : args.offset + args.limit if args.limit else None]
+
+
+def cmd_metadata(args):
+    source, path = connect(args), media_path(args)
+    item = next((i for i in source.media(args.device, os.path.dirname(path) or None) if i["relativePath"] == path), None)
+    if item is None:
+        raise BridgeError("not_found", f"{path} is not on {args.device}.")
+    location = source.locate(args.device, path)
+    details = probe_video(location) if extension(path) in VIDEO_MIME else probe_photo(location, extension(path))
+    return {**item, **details}
+
+
+def cmd_extract_frames(args):
+    workspace, path = Workspace(guess_workspace(args)), media_path(args)
+    location = connect(args).locate(args.device, path)
+    if extension(path) in PHOTO_MIME:
+        return extract_photo(workspace, args, path, location)
+    if not 0 < args.fps <= 60:
+        raise BridgeError("invalid_fps", "--fps must be between 0 and 60.")
+    duration = probe_video(location)["durationSec"]
+    start, end = max(args.start, 0.0), min(args.end if args.end is not None else duration, duration)
+    if start >= end:
+        raise BridgeError("invalid_range", f"--start must be before --end, within the clip's {duration}s.")
+
+    stem = os.path.splitext(os.path.basename(path))[0]
+    folder = workspace.folder("temp_cache/frames") / workspace.claim("frames", stem, args.device, path)
+    folder.mkdir(exist_ok=True)
+    size = args.max_size
+    with tempfile.TemporaryDirectory(prefix=".partial-", dir=folder) as staging:
+        # round=up makes frame N show exactly start + N/fps; the default rounding is up to half a step late.
+        result = run_tool(
+            find_tool("ffmpeg"), "-nostdin", "-v", "error", "-hwaccel", "videotoolbox", *http_input_options(location),
+            "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", location, "-map", "0:v:0", "-vf",
+            f"fps={args.fps}:round=up,scale=w='if(gte(iw,ih),min(iw,{size}),-2)':h='if(gte(iw,ih),-2,min(ih,{size}))',"
+            "format=yuvj420p", "-q:v", "3", f"{staging}/%06d.jpg",
+        )  # fmt: skip
+        frames = []
+        for index, name in enumerate(sorted(os.listdir(staging))):
+            time_sec = round(start + index / args.fps, 3)
+            target = folder / f"{stem}_t{time_sec:09.3f}.jpg"
+            os.replace(f"{staging}/{name}", target)
+            frames.append({"file": str(target.relative_to(workspace.root)), "timeSec": time_sec})
+    if not frames:
+        raise BridgeError("extraction_failed", f"No frames could be extracted: {tool_error(result)}")
+
+    # Coverage reflects the frames that really arrived, not the range that was asked for.
+    expected = math.ceil((end - start) * args.fps - 1e-6)
+    complete = len(frames) >= expected - 1 and result.returncode == 0
+    covered_to = end if complete else min(end, start + len(frames) / args.fps)
+    counts = args.fps >= MIN_COVERAGE_FPS
+    is_reinspection = args.fps >= DENSE_FPS and (end - start) < duration - 0.5
+
+    def change(status):
+        entry = coverage_entry(status, args.device, path, duration)
+        entry["keyframes"] = True
+        if counts:
+            entry["scannedRanges"] = merge_ranges([*entry["scannedRanges"], [round(start, 3), round(covered_to, 3)]])
+        if not gaps(entry):
+            entry["percentScanned"] = 100
+        else:
+            entry["percentScanned"] = floor1(100 * sum(b - a for a, b in entry["scannedRanges"]) / duration)
+        label = f"{clock(start)}-{clock(math.ceil(covered_to))}"
+        if is_reinspection and label not in entry["reinspectedRanges"]:
+            entry["reinspectedRanges"].append(label)
+        status["currentClip"] = entry["filename"]
+
+    command = f"extract-frames {os.path.basename(path)} --fps {args.fps:g} --range {start:g}-{end:g}"
+    status = workspace.update_status(change, command)
+    entry = coverage_entry(status, args.device, path, duration)
+    output = {
+        "ok": complete,
+        "framesDir": str(folder),
+        "frameCount": len(frames),
+        "fps": args.fps,
+        "startSec": start,
+        "endSec": end,
+        "durationSec": duration,
+        "percentScanned": entry["percentScanned"],
+        "unscannedRanges": gaps(entry),
+        "frames": frames,
+    }
+    if not complete:
+        output.update(error="incomplete_extraction", message=f"Only {len(frames)} of {expected} frames: {tool_error(result)}")
+    elif not counts:
+        output["warning"] = f"Below {MIN_COVERAGE_FPS} fps, frames are too sparse to count toward coverage."
+    return output
+
+
+def extract_photo(workspace, args, path, location):
+    """Agents cannot open HEIC or DNG, so photos become a single analysis-sized JPEG."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    folder = workspace.folder("temp_cache/frames") / workspace.claim("frames", stem, args.device, path)
+    folder.mkdir(exist_ok=True)
+    target = folder / f"{stem}.jpg"
+    details = probe_photo(location, extension(path))
+    size = str(min(args.max_size, max(details["width"], details["height"])))
+    with photo_on_disk(location) as source:
+        result = run_tool("/usr/bin/sips", "-s", "format", "jpeg", "-Z", size, source, "--out", str(target), timeout=90)
+    if not target.exists():
+        raise BridgeError("extraction_failed", f"The photo could not be converted: {tool_error(result)}")
+
+    def change(status):
+        entry = coverage_entry(status, args.device, path, 0)
+        entry.update(keyframes=True, percentScanned=100, scannedRanges=[])
+        status["currentClip"] = entry["filename"]
+
+    workspace.update_status(change, f"extract-frames {os.path.basename(path)}")
+    frame = {"file": str(target.relative_to(workspace.root)), "timeSec": 0}
+    return {"ok": True, "framesDir": str(folder), "frameCount": 1, "percentScanned": 100, "frames": [frame], **details}
+
+
+def cmd_extract_audio(args):
+    workspace, path = Workspace(guess_workspace(args)), media_path(args)
+    if extension(path) not in VIDEO_MIME:
+        raise BridgeError("unsupported_type", "Photos have no audio.")
+    location = connect(args).locate(args.device, path)
+    details = probe_video(location)
+    if not details["hasAudio"]:
+        return {"ok": True, "hasAudio": False, "message": "This clip has no audio track.", "path": None}
+    stem = os.path.splitext(os.path.basename(path))[0]
+    target = workspace.folder("temp_cache/audio") / f"{workspace.claim('audio', stem, args.device, path)}.wav"
+    partial = target.with_name(f".{target.name}.{secrets.token_hex(4)}.part")
+    try:
+        # 0:a:0 because newer iPhones add a second, spatial track that ffmpeg cannot decode.
+        result = run_tool(
+            find_tool("ffmpeg"), "-nostdin", "-v", "error", *http_input_options(location), "-i", location, "-map",
+            "0:a:0", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-f", "wav", str(partial),
+        )  # fmt: skip
+        if result.returncode != 0 or not partial.exists():
+            raise BridgeError("extraction_failed", f"Audio extraction failed: {tool_error(result)}")
+        seconds = round(partial.stat().st_size / 32000, 2)  # 16 kHz, 16-bit, mono
+        if seconds < details["durationSec"] * 0.95 - 1:
+            raise BridgeError("incomplete_extraction", f"Only {seconds}s of {details['durationSec']}s was read. Try again.")
+        os.replace(partial, target)
+    finally:
+        if partial.exists():
+            partial.unlink()
+
+    def change(status):
+        entry = coverage_entry(status, args.device, path, details["durationSec"])
+        entry["audioWav"] = True
+        status["currentClip"] = entry["filename"]
+
+    workspace.update_status(change, f"extract-audio {os.path.basename(path)}")
+    return {"ok": True, "hasAudio": True, "path": str(target), "durationSec": seconds, "sizeBytes": target.stat().st_size}
+
+
+def cmd_set_status(args):
+    workspace = Workspace(guess_workspace(args))
+
+    def change(status):
+        status["state"] = args.state
+        for field, value in (
+            ("phase", args.phase), ("message", args.message), ("agentName", args.agent),
+            ("processedClips", args.processed), ("totalClips", args.total), ("currentClip", args.current),
+        ):  # fmt: skip
+            if value is not None:
+                status[field] = value
+        if status["processedClips"] < 0 or status["totalClips"] < 0:
+            raise BridgeError("invalid_progress", "--processed and --total cannot be negative.")
+        if status["totalClips"] and status["processedClips"] > status["totalClips"]:
+            raise BridgeError("invalid_progress", "--processed cannot exceed --total.")
+        if args.current is None and args.state in ("idle", "completed"):
+            status["currentClip"] = None
+
+    return workspace.update_status(change)
+
+
+def validate_item(raw, position, warnings):
+    where = f"items[{position}]"
+
+    def need(field, kinds):
+        value = raw.get(field)
+        if not isinstance(value, kinds) or isinstance(value, bool) or value == "":
+            raise BridgeError("invalid_selection", f"{where}.{field} is missing or has the wrong type.")
+        return value
+
+    if not isinstance(raw, dict):
+        raise BridgeError("invalid_selection", f"{where} must be an object.")
+    path = clean_relative_path(need("relativePath", str))
+    ext = extension(path)
+    if ext not in MEDIA_MIME:
+        raise BridgeError("invalid_selection", f"{where}.relativePath is not a supported photo or video.")
+    # `list` calls it `id`; accept either so items can be pasted straight across.
+    raw = {**raw, "mediaId": raw.get("mediaId") or raw.get("id")}
+    item = {
+        "mediaId": need("mediaId", str),
+        "deviceId": need("deviceId", str),
+        "relativePath": path,
+        "filename": os.path.basename(path),
+        "kind": "video" if ext in VIDEO_MIME else "photo",
+        "sizeBytes": need("sizeBytes", int),
+        "status": "ai_pick",
+        "role": need("role", str),
+        "reason": need("reason", str),
+        "order": raw["order"] if isinstance(raw.get("order"), int) else position + 1,
+        "highlights": [],
+    }
+    if item["kind"] == "video":
+        item["durationSec"] = need("durationSec", (int, float))
+    if raw.get("status") not in (None, "ai_pick"):
+        warnings.append(f"{item['filename']}: status {raw['status']!r} ignored; only the user can set it, in Mosaic.")
+    if not isinstance(raw.get("highlights", []), list):
+        raise BridgeError("invalid_selection", f"{where}.highlights must be a list.")
+    for highlight in raw.get("highlights", []):
+        try:
+            start, end = float(highlight["startSec"]), float(highlight["endSec"])
+            label = str(highlight.get("label", ""))
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise BridgeError("invalid_selection", f"{where}.highlights need numeric startSec and endSec.") from exc
+        if not 0 <= start < end <= item.get("durationSec", 0) + 0.5:
+            raise BridgeError("invalid_selection", f"{where} highlight {start}-{end}s is outside the clip.")
+        item["highlights"].append({"startSec": start, "endSec": end, "label": label})
+    return item
+
+
+def item_key(item):
+    return item.get("deviceId"), item.get("relativePath")
+
+
+def cmd_write_selection(args):
+    workspace = Workspace(guess_workspace(args))
+    try:
+        text = sys.stdin.read() if args.file == "-" else Path(args.file).read_text("utf-8")
+        data = json.loads(text)
+    except (OSError, ValueError) as exc:
+        raise BridgeError("invalid_selection", f"Could not read the selection JSON: {exc}") from exc
+    raw_items = data.get("items") if isinstance(data, dict) else data
+    if not isinstance(raw_items, list):
+        raise BridgeError("invalid_selection", 'Expected {"items": [...]}.')
+    warnings = []
+    items = [validate_item(raw, position, warnings) for position, raw in enumerate(raw_items)]
+    if len({item_key(item) for item in items}) != len(items):
+        raise BridgeError("invalid_selection", "The same file appears more than once.")
+
+    with workspace.locked():
+        previous = {item_key(item): item for item in workspace.read_selection()["items"]}
+        for item in items:
+            old = previous.pop(item_key(item), None)
+            if old is None:
+                continue
+            for field in ("userNote", "pulledLocalPath", "sha256"):
+                if old.get(field):
+                    item[field] = old[field]
+            if old.get("status") in USER_STATUSES:
+                item["status"] = old["status"]
+                if old["status"] == "removed_by_user":
+                    warnings.append(f"{item['filename']}: the user removed this pick, so it stays removed.")
+        # Decisions the user made in Mosaic survive an agent rewriting its own picks.
+        kept = [old for old in previous.values() if old.get("status") in USER_STATUSES]
+        items.sort(key=lambda item: item["order"])
+        next_order = max((item["order"] for item in items), default=0)
+        for offset, old in enumerate(kept, start=1):
+            old["order"] = next_order + offset
+        workspace.write_selection({"items": items + kept})
+    counts = {}
+    for item in items + kept:
+        counts[item["status"]] = counts.get(item["status"], 0) + 1
+    return {"ok": True, "itemCount": len(items) + len(kept), "byStatus": counts, "warnings": warnings}
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(COPY_CHUNK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def open_source(location):
+    """(stream, expected size) for a device file, opened for reading only."""
+    if location.startswith("http://"):
+        response = http_open(location, timeout=60)
+        return response, int(response.headers["Content-Length"])
+    return open(location, "rb"), os.path.getsize(location)
+
+
+def copy_verified(location, destination, taken):
+    """Copy to `destination`, or a numbered sibling when another file owns that name. Returns (path, size, sha)."""
+    partial = destination.with_name(f".{destination.name}.{secrets.token_hex(4)}.part")
+    digest, size = hashlib.sha256(), 0
+    try:
+        stream, expected = open_source(location)
+        with stream:
+            if shutil.disk_usage(destination.parent).free < expected:
+                raise BridgeError("disk_full", f"{destination.name} needs {expected} bytes of free space on this Mac.")
+            with open(partial, "xb") as file:
+                for chunk in iter(lambda: stream.read(COPY_CHUNK), b""):
+                    file.write(chunk)
+                    digest.update(chunk)
+                    size += len(chunk)
+                file.flush()
+                os.fsync(file.fileno())
+        if size != expected:
+            raise BridgeError("short_read", f"{destination.name}: received {size} of {expected} bytes.")
+        checksum = digest.hexdigest()
+        if file_sha256(partial) != checksum:
+            raise BridgeError("checksum_mismatch", f"{destination.name}: the copy does not match the original.")
+        candidate, number = destination, 2
+        while candidate in taken or (candidate.exists() and file_sha256(candidate) != checksum):
+            candidate = destination.with_name(f"{destination.stem}_{number}{destination.suffix}")
+            number += 1
+        os.replace(partial, candidate)
+        return candidate, size, checksum
+    except OSError as exc:
+        raise BridgeError("copy_failed", f"{destination.name}: {redact(str(exc))}") from exc
+    finally:
+        if partial.exists():
+            partial.unlink()
+
+
+def cmd_pull_approved(args):
+    workspace = Workspace(guess_workspace(args))
+    approved = [item for item in workspace.read_selection()["items"] if item.get("status") in PULLABLE]
+    if not approved:
+        message = "Nothing is approved yet. Ask the user to approve picks in Mosaic, then run this again."
+        return {"ok": True, "pulled": [], "skipped": [], "failed": [], "message": message}
+    folder, source = workspace.folder("selected_media"), connect(args)
+    pulled, skipped, failed = [], [], []
+    previous_state = workspace.read_status()["state"]
+
+    def report(state, current, message):
+        def change(status):
+            status.update(state=state, currentClip=current, message=message)
+
+        workspace.update_status(change, f"pull-approved {current}" if current else None)
+
+    for index, item in enumerate(approved, start=1):
+        path = item["relativePath"]
+        try:
+            clean_relative_path(path)
+            existing = workspace.root / item["pulledLocalPath"] if item.get("pulledLocalPath") else None
+            if existing and existing.parent == folder and existing.is_file() and file_sha256(existing) == item.get("sha256"):
+                skipped.append({"filename": item["filename"], "path": str(existing), "reason": "already copied and verified"})
+                continue
+            report("pulling", item["filename"], f"Copying {index} of {len(approved)} approved files")
+            taken = {
+                workspace.root / other["pulledLocalPath"]
+                for other in workspace.read_selection()["items"]
+                if other.get("pulledLocalPath") and item_key(other) != item_key(item)
+            }
+            target, size, checksum = copy_verified(
+                source.locate(item["deviceId"], path), folder / os.path.basename(path), taken
+            )
+            with workspace.locked():  # Re-read: the user may have edited picks during the copy.
+                selection = workspace.read_selection()
+                for current in selection["items"]:
+                    if item_key(current) == item_key(item):
+                        current["pulledLocalPath"] = str(target.relative_to(workspace.root))
+                        current["sha256"] = checksum
+                workspace.write_selection(selection)
+            pulled.append({"filename": item["filename"], "path": str(target), "sizeBytes": size, "sha256": checksum})
+        except BridgeError as exc:
+            failed.append({"filename": item["filename"], "relativePath": path, "error": exc.code, "message": exc.message})
+    summary = f"Copied {len(pulled)}, already had {len(skipped)}, failed {len(failed)}"
+    report("error" if failed else "idle" if previous_state == "pulling" else previous_state, None, summary)
+    result = {"ok": not failed, "pulled": pulled, "skipped": skipped, "failed": failed, "message": summary}
+    if failed:
+        result["error"] = "pull_incomplete"
+    return result
+
+
+def cmd_clean_temp(args):
+    workspace = Workspace(guess_workspace(args))
+    folder = workspace.folder("temp_cache")
+    before, files = measure(folder)
+    problems = []
+    for entry in list(os.scandir(folder)):
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path)
+            else:
+                os.unlink(entry.path)  # Removes a symlink itself, never what it points to.
+        except OSError as exc:
+            problems.append(f"{entry.name}: {exc.strerror}")
+    status = workspace.update_status(lambda status: status.update(tempClearedAt=now_iso()), "clean-temp")
+    remaining = status["tempCacheBytes"]
+    result = {
+        "ok": not problems,
+        "freedBytes": before - remaining,
+        "removedFiles": files,
+        "tempCacheBytes": remaining,
+        "tempClearedAt": status["tempClearedAt"],
+    }
+    if problems:
+        result.update(error="clean_incomplete", message="; ".join(problems))
+    return result
+
+
+def cmd_storage(args):
+    workspace = Workspace(guess_workspace(args))
+    report = {"workspacePath": str(workspace.root)}
+    for key, name in (("tempCache", "temp_cache"), ("selectedMedia", "selected_media"), ("outputs", "output")):
+        size, count = measure(workspace.root / name)
+        report[key] = {"path": str(workspace.root / name), "bytes": size, "itemCount": count}
+    state_files = [workspace.root / name for name in ("manifest.json", "selection.json", "status.json")]
+    report["stateFilesBytes"] = sum(path.stat().st_size for path in state_files if path.is_file())
+    report["totalLocalBytes"] = report["stateFilesBytes"] + sum(
+        report[key]["bytes"] for key in ("tempCache", "selectedMedia", "outputs")
+    )
+    report["lastCleanedAt"] = workspace.read_status()["tempClearedAt"]
+    return report
+
+
+# ---- Command line ----------------------------------------------------------------------------------
+
+
+class JsonParser(argparse.ArgumentParser):
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        emit({"ok": False, "error": "usage", "message": message})
+        sys.exit(2)
+
+
+def build_parser():
+    common = JsonParser(add_help=False)
+    common.add_argument("--url", help="Mosaic bridge URL (default: auto-discover)")
+    common.add_argument("--token", help="Mosaic bridge token")
+    common.add_argument("--workspace", help="Mosaic workspace directory (default: search upward from here)")
+    parser = JsonParser(prog="media-bridge", description="Read-only device media access for AI agents. Prints JSON.")
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=JsonParser)
+
+    def add(name, handler, help_text, clip=False):
+        command = commands.add_parser(name, parents=[common], help=help_text, description=help_text)
+        command.set_defaults(handler=handler)
+        if clip:
+            command.add_argument("--device", required=True)
+            command.add_argument("--path", required=True, help="device-relative path, e.g. DCIM/102APPLE/IMG_0001.MOV")
+        return command
+
+    add("devices", cmd_devices, "List connected phones, cameras and drives")
+    add("folders", cmd_folders, "Show a device's folder tree").add_argument("--device", required=True)
+    listing = add("list", cmd_list, "List photos and videos, newest first")
+    listing.add_argument("--device", required=True)
+    listing.add_argument("--folder")
+    listing.add_argument("--kind", choices=("photo", "video"))
+    listing.add_argument("--limit", type=int, default=0, help="maximum items (0 = all)")
+    listing.add_argument("--offset", type=int, default=0)
+    add("metadata", cmd_metadata, "Duration, size, fps and codec, without copying the file", clip=True)
+    frames = add("extract-frames", cmd_extract_frames, "Extract analysis frames into temp_cache/frames/", clip=True)
+    frames.add_argument("--fps", type=float, default=0.5)
+    frames.add_argument("--start", type=float, default=0.0, help="seconds")
+    frames.add_argument("--end", type=float, help="seconds (default: end of clip)")
+    frames.add_argument("--max-size", type=int, default=1280, help="longest edge in pixels")
+    add("extract-audio", cmd_extract_audio, "Extract 16 kHz mono WAV into temp_cache/audio/", clip=True)
+    status = add("set-status", cmd_set_status, "Update the live progress shown in Mosaic")
+    status.add_argument("--state", required=True, choices=AGENT_STATES)
+    status.add_argument("--phase")
+    status.add_argument("--message")
+    status.add_argument("--agent", help="your name, e.g. 'Claude Code'")
+    status.add_argument("--processed", type=int)
+    status.add_argument("--total", type=int)
+    status.add_argument("--current", help="filename being worked on")
+    selection = add("write-selection", cmd_write_selection, "Publish your picks to Mosaic for review")
+    selection.add_argument("--file", default="-", help="JSON file, or - for stdin")
+    add("pull-approved", cmd_pull_approved, "Copy user-approved files into selected_media/ with SHA-256")
+    add("clean-temp", cmd_clean_temp, "Empty temp_cache/")
+    add("storage", cmd_storage, "Show how much this workspace stores on the Mac")
+    return parser
+
+
+def emit(data):
+    print(json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def main():
+    args = build_parser().parse_args()
+    try:
+        result = args.handler(args)
+    except BridgeError as exc:
+        result = {"ok": False, "error": exc.code, "message": redact(exc.message)}
+    except KeyboardInterrupt:
+        result = {"ok": False, "error": "interrupted", "message": "Interrupted."}
+    emit(result)
+    return 1 if isinstance(result, dict) and result.get("ok") is False else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
