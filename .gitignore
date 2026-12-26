@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+dist-ssr/
+src-tauri/target/
+src-tauri/gen/schemas/
+*.tsbuildinfo
+
+# Local working directory & Mosaic workspace data (never commit user media/cache/state)
+workspace/
+.mosaic-workspace/
+mosaic-workspace/
+temp_cache/
+selected_media/
+output/
+manifest.json
+selection.json
+status.json
+*.mosaic-cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python / uv / helper build artifacts
+__pycache__/
+*.py[cod]
+.venv/
+helpers/iccore/.build/
+
+# macOS & editor clutter
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*.swo
+.vscode/
+.idea/
+*.log
+npm-debug.log*
+pnpm-debug.log*
