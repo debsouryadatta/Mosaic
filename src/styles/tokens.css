@@ -1,0 +1,202 @@
+/*
+ * Mosaic design tokens: V2 Calm, strict monochrome.
+ *
+ * Themes are keyed on [data-theme], so a subtree can opt into another preset.
+ * The video theater does this with data-theme="dark-pure" to stay black in light themes.
+ */
+
+:root {
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', system-ui,
+    'Helvetica Neue', sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, monospace;
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-md: 13px;
+  --text-base: 14px;
+  --text-lg: 15px;
+  --text-xl: 20px;
+  --text-2xl: 26px;
+  --weight-medium: 550;
+  --weight-semibold: 600;
+
+  /* Shell metrics */
+  --titlebar-height: 42px;
+  --sidebar-width: 216px;
+  --statusbar-height: 28px;
+  --row-height: 32px;
+  --gutter: 28px;
+  /* Space for the native macOS traffic lights under an overlay titlebar. */
+  --traffic-lights-width: 80px;
+
+  /* Shape */
+  --radius-xs: 5px;
+  --radius-sm: 7px;
+  --radius-md: 9px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --duration-fast: 0.12s;
+  --duration-base: 0.2s;
+
+  /* Layers */
+  --z-sticky: 10;
+  --z-capsule: 20;
+  --z-drawer: 30;
+  --z-theater: 40;
+  --z-popover: 50;
+  --z-modal: 60;
+  --z-toast: 70;
+
+  /* The capsule floats over user media, so it is the same glass in every theme. */
+  --capsule-bg: rgba(30, 30, 32, 0.84);
+  --capsule-fg: #ffffff;
+  --capsule-muted: rgba(255, 255, 255, 0.62);
+  --capsule-hover: rgba(255, 255, 255, 0.13);
+  --capsule-shadow: 0 0 0 1px rgba(255, 255, 255, 0.13), 0 16px 40px rgba(0, 0, 0, 0.5);
+}
+
+/* Pure Black: default dark */
+[data-theme='dark-pure'] {
+  color-scheme: dark;
+  --app-bg: #000000;
+  --sidebar-bg: #050505;
+  --titlebar-bg: #040404;
+  --surface-1: #0c0c0c;
+  --surface-2: #141414;
+  --hover-bg: #161616;
+  --active-bg: #1d1d1d;
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.22);
+  --text-primary: #ffffff;
+  --text-secondary: #9a9aa0;
+  --text-tertiary: #5c5c62;
+  --cta-bg: #ffffff;
+  --cta-fg: #000000;
+  --group-bg: #0a0a0a;
+  --popover-bg: #101010;
+  --track-bg: #2c2c2e;
+  --scrim-bg: rgba(0, 0, 0, 0.62);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
+  --shadow-popover: 0 24px 60px rgba(0, 0, 0, 0.75);
+}
+
+/* Soft Carbon */
+[data-theme='dark-carbon'] {
+  color-scheme: dark;
+  --app-bg: #0b0b0c;
+  --sidebar-bg: #101012;
+  --titlebar-bg: #0f0f11;
+  --surface-1: #161618;
+  --surface-2: #1d1d20;
+  --hover-bg: #1a1a1d;
+  --active-bg: #242428;
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --border-default: rgba(255, 255, 255, 0.12);
+  --border-strong: rgba(255, 255, 255, 0.22);
+  --text-primary: #f5f5f7;
+  --text-secondary: #98989d;
+  --text-tertiary: #606066;
+  --cta-bg: #f5f5f7;
+  --cta-fg: #0b0b0c;
+  --group-bg: #131315;
+  --popover-bg: #161618;
+  --track-bg: #323237;
+  --scrim-bg: rgba(11, 11, 12, 0.62);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.16);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.28);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-popover: 0 24px 60px rgba(0, 0, 0, 0.6);
+}
+
+/* Pure White: default light */
+[data-theme='light-pure'] {
+  color-scheme: light;
+  --app-bg: #ffffff;
+  --sidebar-bg: #fafafa;
+  --titlebar-bg: #fcfcfc;
+  --surface-1: #f5f5f6;
+  --surface-2: #ececee;
+  --hover-bg: #f3f3f5;
+  --active-bg: #eaeaef;
+  --border-subtle: rgba(0, 0, 0, 0.07);
+  --border-default: rgba(0, 0, 0, 0.11);
+  --border-strong: rgba(0, 0, 0, 0.2);
+  --text-primary: #000000;
+  --text-secondary: #58585f;
+  --text-tertiary: #8e8e93;
+  --cta-bg: #000000;
+  --cta-fg: #ffffff;
+  --group-bg: #fbfbfc;
+  --popover-bg: #ffffff;
+  --track-bg: #d8d8dd;
+  --scrim-bg: rgba(255, 255, 255, 0.62);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.18);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.32);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.08);
+  --shadow-popover: 0 24px 60px rgba(0, 0, 0, 0.16);
+}
+
+/* Soft Paper */
+[data-theme='light-paper'] {
+  color-scheme: light;
+  --app-bg: #f7f7f5;
+  --sidebar-bg: #f1f1ed;
+  --titlebar-bg: #f4f4f1;
+  --surface-1: #eaeae5;
+  --surface-2: #e2e2dc;
+  --hover-bg: #efefeb;
+  --active-bg: #e2e2dc;
+  --border-subtle: rgba(0, 0, 0, 0.075);
+  --border-default: rgba(0, 0, 0, 0.11);
+  --border-strong: rgba(0, 0, 0, 0.2);
+  --text-primary: #111111;
+  --text-secondary: #575752;
+  --text-tertiary: #8a8a82;
+  --cta-bg: #111111;
+  --cta-fg: #f7f7f5;
+  --group-bg: #fcfcfa;
+  --popover-bg: #fcfcfa;
+  --track-bg: #d3d3cb;
+  --scrim-bg: rgba(247, 247, 245, 0.62);
+  --scrollbar-thumb: rgba(0, 0, 0, 0.18);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.32);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.08);
+  --shadow-popover: 0 24px 60px rgba(30, 30, 22, 0.16);
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+  letter-spacing: -0.02em;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+/* A transparent border insets the thumb so it reads as a slim macOS overlay bar. */
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 5px;
+  background: var(--scrollbar-thumb) content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
