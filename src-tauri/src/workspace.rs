@@ -1,0 +1,697 @@
+//! Workspace folders: bootstrapping, the shared JSON files, and live change events.
+
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use notify::{RecursiveMode, Watcher};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use crate::models::{
+    now_iso, BridgeInfo, SelectionFile, SelectionItem, StatusFile, WorkspaceInfo, WorkspaceSummary,
+};
+use crate::state::AppCore;
+use crate::storage::{self, BUCKET_FOLDERS};
+
+pub const BRIDGE_FILE: &str = ".mosaic-bridge.json";
+/// `media-bridge` takes the same lock around its own updates.
+const LOCK_FILE: &str = ".mosaic-state.lock";
+const SKILL_FOLDERS: [&str; 2] = [".agents/skills/media-curator", ".claude/skills/media-curator"];
+const MAX_RECENT: usize = 12;
+
+const DEBOUNCE: Duration = Duration::from_millis(250);
+/// During a long frame extraction events never pause, so changes are also flushed this often.
+const MAX_DELAY: Duration = Duration::from_millis(1500);
+
+const FALLBACK_AGENTS_MD: &str = r#"# Mosaic workspace
+
+You are curating photos and videos for a short edit. Mosaic is running and shows your work live.
+
+## Rules
+- Connected devices are read-only. Never write to, move or delete anything on them.
+- Never copy media in bulk. Only clips the user approved may land in `selected_media/`.
+- Put extracted frames and audio in `temp_cache/`, and finished videos in `output/`.
+- Never change items the user marked `approved`, `added_by_user` or `removed_by_user`.
+
+## Files
+- `selection.json`: your picks. Add items with `"status": "ai_pick"`, a `role`, a `reason` and `highlights`.
+- `status.json`: your progress. Keep `state`, `phase`, `currentClip` and `progressPercent` current, and set
+  `state` to `completed` only when the render is finished: temporary files are cleared at that point.
+- `.mosaic-bridge.json`: address and token of the local media server. Never share it.
+
+See `.agents/skills/media-curator/SKILL.md` for the workflow.
+"#;
+
+const FALLBACK_SKILL_MD: &str = r#"---
+name: media-curator
+description: Review clips on connected devices through Mosaic, propose picks in selection.json, and render the approved edit.
+---
+
+# Media curator
+
+1. Read `.mosaic-bridge.json` for `baseUrl` and `token`. Send the token as `Authorization: Bearer <token>`.
+2. `GET /api/devices`, then `GET /api/devices/{id}/media` to list clips. Stream them from `streamUrl`.
+3. Inspect every clip with ffmpeg against `streamUrl`; write frames and audio to `temp_cache/`.
+4. Record picks in `selection.json` as `ai_pick` and progress in `status.json`.
+5. Wait for the user to approve. Then `POST /api/pull-approved` copies approved clips to `selected_media/`.
+6. Render from `selected_media/` into `output/`, then set `status.json` `state` to `completed`.
+"#;
+
+// ---------- JSON files ----------
+
+/// Holds the cross-process lock until dropped. Not reentrant.
+struct StateLock(fs::File);
+
+impl StateLock {
+    fn acquire(workspace: &Path) -> io::Result<Self> {
+        let file = fs::OpenOptions::new().create(true).append(true).open(workspace.join(LOCK_FILE))?;
+        // SAFETY: the descriptor belongs to `file`, which outlives the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(file))
+    }
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+/// Replaces a file in one step, so readers never see half of it.
+pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let suffix = hex::encode(rand::random::<[u8; 4]>());
+    let temporary = path.with_file_name(format!(".{name}.{suffix}.tmp"));
+    let written = (|| {
+        let mut file = fs::File::create_new(&temporary)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        io::Write::write_all(&mut file, bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
+}
+
+pub fn write_json<T: Serialize>(path: &Path, value: &T, mode: u32) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    atomic_write(path, &bytes, mode)
+}
+
+/// `Ok(None)` when the file does not exist. Unreadable JSON is an error, never a default,
+/// so nothing downstream can overwrite a file it failed to understand.
+pub fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            io::Error::new(ErrorKind::InvalidData, format!("{name} is not valid: {e}"))
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Edits a state file in place, keeping fields this app does not know about.
+pub fn patch_json(workspace: &Path, name: &str, change: impl FnOnce(&mut Value)) -> io::Result<()> {
+    let _lock = StateLock::acquire(workspace)?;
+    let path = workspace.join(name);
+    let mut value = match read_json::<Value>(&path)? {
+        Some(value) if value.is_object() => value,
+        Some(_) => return Err(io::Error::new(ErrorKind::InvalidData, format!("{name} is not an object"))),
+        None if name == "selection.json" => serde_json::to_value(SelectionFile::default())?,
+        None => serde_json::to_value(StatusFile::default())?,
+    };
+    let before = value.clone();
+    change(&mut value);
+    if value == before {
+        return Ok(());
+    }
+    write_json(&path, &value, 0o644)
+}
+
+fn selection_items(selection: &mut Value) -> impl Iterator<Item = &mut Value> {
+    selection["items"].as_array_mut().into_iter().flatten().filter(|item| item.is_object())
+}
+
+pub fn record_pull(workspace: &Path, item: &SelectionItem, local_path: &str, sha256: &str) -> io::Result<()> {
+    patch_json(workspace, "selection.json", |selection| {
+        for entry in selection_items(selection) {
+            if entry["deviceId"] == item.device_id.as_str()
+                && entry["relativePath"] == item.relative_path.as_str()
+            {
+                entry["pulledLocalPath"] = json!(local_path);
+                entry["sha256"] = json!(sha256);
+            }
+        }
+        selection["updatedAt"] = json!(now_iso());
+    })
+}
+
+/// Clears `pulledLocalPath` for one deleted entry, or for every item whose copy is gone.
+pub fn forget_pulled(workspace: &Path, removed: Option<&str>) -> io::Result<()> {
+    patch_json(workspace, "selection.json", |selection| {
+        let mut changed = false;
+        for entry in selection_items(selection) {
+            let Some(local) = entry["pulledLocalPath"].as_str() else { continue };
+            let deleted = match removed {
+                Some(name) => {
+                    let gone = Path::new("selected_media").join(name);
+                    Path::new(local).starts_with(gone)
+                }
+                None => workspace.join(local).symlink_metadata().is_err(),
+            };
+            if deleted {
+                entry["pulledLocalPath"] = Value::Null;
+                changed = true;
+            }
+        }
+        if changed {
+            selection["updatedAt"] = json!(now_iso());
+        }
+    })
+}
+
+/// Saves the user's edits on top of the file on disk. Fields the UI does not know survive,
+/// and so do copies recorded after the UI loaded its version.
+pub fn save_selection(workspace: &Path, selection: &SelectionFile) -> io::Result<SelectionFile> {
+    let mut saved = serde_json::to_value(selection)?;
+    saved["updatedAt"] = json!(now_iso());
+    saved["updatedBy"] = json!("user");
+    patch_json(workspace, "selection.json", |current| {
+        for item in selection_items(&mut saved) {
+            let Some(old) = selection_items(current).find(|old| old["mediaId"] == item["mediaId"]) else {
+                continue;
+            };
+            if item["pulledLocalPath"].is_null() && !old["pulledLocalPath"].is_null() {
+                item["pulledLocalPath"] = old["pulledLocalPath"].clone();
+                item["sha256"] = old["sha256"].clone();
+            }
+            keep_unknown_fields(item, old);
+        }
+        keep_unknown_fields(&mut saved, current);
+        *current = saved.clone();
+    })?;
+    Ok(serde_json::from_value(saved)?)
+}
+
+fn keep_unknown_fields(new: &mut Value, old: &Value) {
+    if let (Some(new), Some(old)) = (new.as_object_mut(), old.as_object()) {
+        for (key, value) in old {
+            new.entry(key.as_str()).or_insert_with(|| value.clone());
+        }
+    }
+}
+
+// ---------- Bootstrapping ----------
+
+fn refuse(message: &str) -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, message)
+}
+
+/// Checks where a workspace would really land before anything is created there.
+fn checked_location(path: &str) -> io::Result<PathBuf> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let path = match path.trim().strip_prefix("~") {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(path.trim()),
+    };
+    if !path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(refuse("Choose a workspace folder with a full path."));
+    }
+    let existing = path.ancestors().find(|p| p.exists()).unwrap_or(Path::new("/"));
+    let rest = path.strip_prefix(existing).unwrap_or(Path::new("")).to_path_buf();
+    let real = existing.canonicalize()?.join(rest);
+    if real.starts_with("/Volumes") || real.components().any(|c| c.as_os_str() == "DCIM") {
+        return Err(refuse(
+            "Workspaces must live on this Mac. Mosaic never writes to external drives or camera folders.",
+        ));
+    }
+    if real.parent().is_none() || home.canonicalize().is_ok_and(|home| home.starts_with(&real)) {
+        return Err(refuse("Choose a dedicated folder for this workspace."));
+    }
+    // `join("")` leaves a trailing slash behind.
+    Ok(real.components().collect())
+}
+
+fn write_if_missing(path: &Path, contents: impl FnOnce() -> io::Result<Vec<u8>>) -> io::Result<()> {
+    if path.symlink_metadata().is_ok() {
+        return Ok(());
+    }
+    atomic_write(path, &contents()?, 0o644)
+}
+
+fn template(assets: &[PathBuf], candidates: &[&str], fallback: &str) -> Vec<u8> {
+    assets
+        .iter()
+        .flat_map(|root| candidates.iter().map(move |name| root.join("templates").join(name)))
+        .find_map(|path| fs::read(path).ok().filter(|bytes| !bytes.is_empty()))
+        .unwrap_or_else(|| fallback.as_bytes().to_vec())
+}
+
+/// Creates whatever a workspace is missing. Existing files are never overwritten.
+pub fn bootstrap(path: &str, assets: &[PathBuf]) -> io::Result<WorkspaceInfo> {
+    let root = checked_location(path)?;
+    fs::create_dir_all(&root)?;
+    let root = root.canonicalize()?;
+    for bucket in BUCKET_FOLDERS {
+        storage::ensure_bucket(&root, bucket)?;
+    }
+    write_if_missing(&root.join("AGENTS.md"), || Ok(template(assets, &["AGENTS.md"], FALLBACK_AGENTS_MD)))?;
+    let claude = root.join("CLAUDE.md");
+    if claude.symlink_metadata().is_err() && symlink("AGENTS.md", &claude).is_err() {
+        fs::copy(root.join("AGENTS.md"), &claude)?;
+    }
+    let skill = template(
+        assets,
+        &["SKILL.md", "media-curator/SKILL.md", "skills/media-curator/SKILL.md"],
+        FALLBACK_SKILL_MD,
+    );
+    for folder in SKILL_FOLDERS {
+        fs::create_dir_all(root.join(folder))?;
+        write_if_missing(&root.join(folder).join("SKILL.md"), || Ok(skill.clone()))?;
+    }
+
+    let name = root.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let pretty = |value: Value| Ok(serde_json::to_vec_pretty(&value)?);
+    write_if_missing(&root.join("manifest.json"), || {
+        pretty(json!({ "version": 1, "name": name, "createdAt": now_iso() }))
+    })?;
+    write_if_missing(&root.join("selection.json"), || {
+        pretty(serde_json::to_value(SelectionFile::default())?)
+    })?;
+    write_if_missing(&root.join("status.json"), || pretty(serde_json::to_value(StatusFile::default())?))?;
+    Ok(info(&root))
+}
+
+pub fn info(root: &Path) -> WorkspaceInfo {
+    let manifest: Option<Value> = read_json(&root.join("manifest.json")).ok().flatten();
+    WorkspaceInfo {
+        name: root.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+        path: root.to_string_lossy().into_owned(),
+        created_at: manifest.and_then(|m| m["createdAt"].as_str().map(str::to_string)),
+    }
+}
+
+pub fn scaffold_ready(root: &Path) -> bool {
+    let files = ["AGENTS.md", "CLAUDE.md", "manifest.json", "selection.json", "status.json"];
+    files.iter().all(|file| root.join(file).is_file())
+        && SKILL_FOLDERS.iter().all(|folder| root.join(folder).join("SKILL.md").is_file())
+}
+
+fn write_bridge_file(root: &Path, bridge: &BridgeInfo) -> io::Result<()> {
+    let mut value = serde_json::to_value(bridge)?;
+    value["workspacePath"] = json!(root);
+    // Holds the session token: readable by this user only.
+    write_json(&root.join(BRIDGE_FILE), &value, 0o600)
+}
+
+/// Removes the bridge file unless another Mosaic instance has replaced it.
+pub fn remove_bridge_file(root: &Path, bridge: &BridgeInfo) {
+    let path = root.join(BRIDGE_FILE);
+    if let Ok(Some(value)) = read_json::<Value>(&path) {
+        if value["token"] == bridge.token.as_str() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+// ---------- Watching ----------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Changes {
+    selection: bool,
+    status: bool,
+    outputs: bool,
+    storage: bool,
+}
+
+impl Changes {
+    fn merge(&mut self, other: Changes) {
+        self.selection |= other.selection;
+        self.status |= other.status;
+        self.outputs |= other.outputs;
+        self.storage |= other.storage;
+    }
+}
+
+fn classify(root: &Path, path: &Path) -> Changes {
+    let first = path.strip_prefix(root).ok().and_then(|p| p.components().next());
+    let storage = Changes { storage: true, ..Changes::default() };
+    match first.and_then(|c| c.as_os_str().to_str()) {
+        Some("selection.json") => Changes { selection: true, ..storage },
+        Some("status.json") => Changes { status: true, ..storage },
+        Some("output") => Changes { outputs: true, ..storage },
+        Some("temp_cache" | "selected_media" | "manifest.json") => storage,
+        _ => Changes::default(),
+    }
+}
+
+/// Watches a workspace until dropped.
+pub struct WorkspaceWatcher {
+    _watcher: notify::RecommendedWatcher,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WorkspaceWatcher {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn watch(core: &Arc<AppCore>, root: &Path) -> notify::Result<WorkspaceWatcher> {
+    let (sender, mut receiver) = mpsc::unbounded_channel::<Changes>();
+    let watched = root.to_path_buf();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let Ok(event) = event else { return };
+        if event.kind.is_access() {
+            return;
+        }
+        let mut changes = Changes::default();
+        if event.need_rescan() {
+            changes = Changes { selection: true, status: true, outputs: true, storage: true };
+        }
+        for path in &event.paths {
+            changes.merge(classify(&watched, path));
+        }
+        if changes != Changes::default() {
+            let _ = sender.send(changes);
+        }
+    })?;
+    watcher.watch(root, RecursiveMode::Recursive)?;
+
+    let (core, root) = (Arc::downgrade(core), root.to_path_buf());
+    let mut render = RenderMonitor::new(&root);
+    let task = tokio::spawn(async move {
+        while let Some(mut changes) = receiver.recv().await {
+            let deadline = tokio::time::Instant::now() + MAX_DELAY;
+            loop {
+                let quiet = (tokio::time::Instant::now() + DEBOUNCE).min(deadline);
+                match tokio::time::timeout_at(quiet, receiver.recv()).await {
+                    Ok(Some(more)) => changes.merge(more),
+                    Ok(None) => return,
+                    Err(_) => break,
+                }
+            }
+            let Some(core) = core.upgrade() else { return };
+            core.workspace_changed(&root, changes, &mut render).await;
+        }
+    });
+    Ok(WorkspaceWatcher { _watcher: watcher, task })
+}
+
+/// Decides when a render has just finished.
+///
+/// Only an explicit `completed` in `status.json` counts. A new file in `output/` alone does
+/// not: ffmpeg may still be writing it from the very frames a cleanup would delete.
+struct RenderMonitor {
+    completed: bool,
+    updated_at: String,
+    newest_output: Option<SystemTime>,
+}
+
+fn newest_output(root: &Path) -> Option<SystemTime> {
+    fs::read_dir(root.join("output")).ok()?.flatten().filter_map(|e| e.metadata().ok()?.modified().ok()).max()
+}
+
+impl RenderMonitor {
+    /// Starts from the current state, so opening a finished workspace is not a new render.
+    fn new(root: &Path) -> Self {
+        let status: StatusFile = read_json(&root.join("status.json")).ok().flatten().unwrap_or_default();
+        Self {
+            completed: status.state == "completed",
+            updated_at: status.updated_at,
+            newest_output: newest_output(root),
+        }
+    }
+
+    fn just_finished(&mut self, root: &Path, status: &StatusFile) -> bool {
+        let completed = status.state == "completed";
+        let output = newest_output(root);
+        // Back-to-back renders can go completed -> completed between two debounced reads.
+        let another = status.updated_at != self.updated_at && output > self.newest_output;
+        let finished = completed && (!self.completed || another);
+        self.completed = completed;
+        self.updated_at.clone_from(&status.updated_at);
+        if completed {
+            self.newest_output = output;
+        }
+        finished
+    }
+}
+
+impl AppCore {
+    async fn workspace_changed(&self, root: &Path, changes: Changes, render: &mut RenderMonitor) {
+        if changes.selection {
+            self.publish_selection().await;
+        }
+        if changes.status {
+            if let Some(status) = self.publish_status().await {
+                let finished = render.just_finished(root, &status);
+                if finished && self.settings().auto_clear_temp_after_render {
+                    if let Err(error) = self.clear_storage("temp_cache").await {
+                        eprintln!("mosaic: could not clear temporary files: {error}");
+                    }
+                    return;
+                }
+            }
+        }
+        if changes.outputs {
+            self.publish_outputs().await;
+        }
+        if changes.storage {
+            self.publish_storage().await;
+        }
+    }
+
+    pub async fn open_workspace(self: &Arc<Self>, path: &str) -> Result<WorkspaceInfo, String> {
+        let _switching = self.switching.lock().await;
+        let path = path.to_string();
+        let info = self
+            .blocking(move |core| bootstrap(&path, &core.assets))
+            .await
+            .map_err(|e| format!("Could not open that workspace. {e}"))?;
+        let root = PathBuf::from(&info.path);
+        let previous = self.workspace();
+        if let Some(bridge) = self.urls.bridge() {
+            if let Some(old) = previous.filter(|old| *old != root) {
+                remove_bridge_file(&old, bridge);
+            }
+            write_bridge_file(&root, bridge).map_err(|e| format!("Could not write {BRIDGE_FILE}: {e}"))?;
+        }
+        let watcher = watch(self, &root).map_err(|e| format!("Could not watch that workspace: {e}"))?;
+        self.set_workspace(Some(root.clone()), Some(watcher));
+        self.update_config(|config| {
+            config.recent_workspaces.retain(|recent| recent.path != info.path);
+            config.recent_workspaces.insert(
+                0,
+                WorkspaceSummary {
+                    name: info.name.clone(),
+                    path: info.path.clone(),
+                    last_opened_at: Some(now_iso()),
+                    pick_count: None,
+                    output_count: None,
+                },
+            );
+            config.recent_workspaces.truncate(MAX_RECENT);
+        });
+        self.publish_selection().await;
+        self.publish_status().await;
+        self.publish_outputs().await;
+        self.publish_storage().await;
+        Ok(info)
+    }
+
+    /// Recent workspaces that still exist, with live counts.
+    pub async fn recent_workspaces(&self) -> Vec<WorkspaceSummary> {
+        self.blocking(|core| {
+            let mut recent = core.config().recent_workspaces.clone();
+            recent.retain(|workspace| Path::new(&workspace.path).is_dir());
+            for workspace in &mut recent {
+                let root = Path::new(&workspace.path);
+                let selection: Option<SelectionFile> = read_json(&root.join("selection.json")).ok().flatten();
+                workspace.pick_count = selection
+                    .map(|s| s.items.iter().filter(|item| item.status != "removed_by_user").count() as u64);
+                workspace.output_count = fs::read_dir(root.join("output")).ok().map(|files| {
+                    let visible = |f: &fs::DirEntry| !f.file_name().as_encoded_bytes().starts_with(b".");
+                    files.flatten().filter(visible).count() as u64
+                });
+            }
+            recent
+        })
+        .await
+    }
+
+    pub async fn selection(&self) -> Result<SelectionFile, String> {
+        let path = self.require_workspace()?.join("selection.json");
+        let selection = self.blocking(move |_| read_json(&path)).await.map_err(|e| e.to_string())?;
+        Ok(selection.unwrap_or_default())
+    }
+
+    pub async fn save_selection(&self, selection: SelectionFile) -> Result<SelectionFile, String> {
+        let workspace = self.require_workspace()?;
+        let saved = self
+            .blocking(move |_| save_selection(&workspace, &selection))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit("selection:updated", &saved);
+        Ok(saved)
+    }
+
+    pub async fn status(&self) -> Result<StatusFile, String> {
+        let path = self.require_workspace()?.join("status.json");
+        let status = self.blocking(move |_| read_json(&path)).await.map_err(|e| e.to_string())?;
+        Ok(status.unwrap_or_default())
+    }
+
+    /// An agent may write its files in place, so a half-written one is read again shortly.
+    pub async fn publish_selection(&self) {
+        for _ in 0..3 {
+            if let Ok(selection) = self.selection().await {
+                self.emit("selection:updated", &selection);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    pub async fn publish_status(&self) -> Option<StatusFile> {
+        for _ in 0..3 {
+            if let Ok(status) = self.status().await {
+                self.emit("status:updated", &status);
+                return Some(status);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        None
+    }
+
+    pub async fn publish_outputs(&self) {
+        let outputs = self.outputs().await;
+        self.emit("outputs:updated", &outputs);
+    }
+
+    pub async fn publish_storage(&self) -> crate::models::StorageInventory {
+        let inventory = self.inventory().await;
+        self.emit("storage:updated", &inventory);
+        inventory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bootstraps_without_overwriting_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("My Trip");
+        let info = bootstrap(path.to_str().unwrap(), &[]).unwrap();
+        let root = PathBuf::from(&info.path);
+        assert_eq!(info.name, "My Trip");
+        assert!(info.created_at.is_some());
+        assert!(scaffold_ready(&root));
+        assert!(BUCKET_FOLDERS.iter().all(|folder| root.join(folder).is_dir()));
+        assert_eq!(fs::read_link(root.join("CLAUDE.md")).unwrap(), Path::new("AGENTS.md"));
+
+        fs::write(root.join("AGENTS.md"), "mine").unwrap();
+        fs::write(root.join("selection.json"), r#"{"items":[{"mediaId":"a"}]}"#).unwrap();
+        fs::write(root.join("temp_cache/keep.wav"), "x").unwrap();
+        bootstrap(path.to_str().unwrap(), &[]).unwrap();
+        assert_eq!(fs::read_to_string(root.join("CLAUDE.md")).unwrap(), "mine");
+        assert!(fs::read_to_string(root.join("selection.json")).unwrap().contains("mediaId"));
+        assert!(root.join("temp_cache/keep.wav").exists());
+    }
+
+    #[test]
+    fn prefers_repository_templates() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        fs::create_dir_all(assets.join("templates")).unwrap();
+        fs::write(assets.join("templates/AGENTS.md"), "from template").unwrap();
+        let info = bootstrap(dir.path().join("ws").to_str().unwrap(), &[assets]).unwrap();
+        assert_eq!(fs::read_to_string(Path::new(&info.path).join("AGENTS.md")).unwrap(), "from template");
+    }
+
+    #[test]
+    fn refuses_devices_and_broad_folders() {
+        let home = dirs::home_dir().unwrap();
+        for bad in
+            ["/", "~", "relative/path", "/Volumes/SANDISK/ws", "/tmp/../Volumes/x", "/tmp/DCIM/ws", "/Users"]
+        {
+            assert!(checked_location(bad).is_err(), "{bad}");
+        }
+        assert!(checked_location(home.to_str().unwrap()).is_err());
+        assert_eq!(
+            checked_location("~/some-new-mosaic").unwrap(),
+            home.canonicalize().unwrap().join("some-new-mosaic")
+        );
+        assert!(!Path::new("/Volumes/SANDISK").exists(), "checking must not create anything");
+    }
+
+    #[test]
+    fn saving_keeps_unknown_fields_and_newer_pulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("selection.json");
+        let on_disk = json!({ "agentNotes": "x", "items": [{
+            "mediaId": "a", "score": 9, "pulledLocalPath": "selected_media/a.mov", "sha256": "ff"
+        }]});
+        fs::write(&file, on_disk.to_string()).unwrap();
+        let edited = SelectionFile {
+            items: vec![SelectionItem {
+                media_id: "a".into(),
+                status: "approved".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let saved = save_selection(dir.path(), &edited).unwrap();
+        assert_eq!(saved.items[0].pulled_local_path.as_deref(), Some("selected_media/a.mov"));
+        let value: Value = read_json(&file).unwrap().unwrap();
+        assert_eq!((&value["agentNotes"], &value["items"][0]["score"]), (&json!("x"), &json!(9)));
+        assert_eq!(value["items"][0]["status"], "approved");
+    }
+
+    #[test]
+    fn a_corrupt_state_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("selection.json");
+        fs::write(&file, "{ half").unwrap();
+        assert!(save_selection(dir.path(), &SelectionFile::default()).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ half");
+    }
+
+    #[test]
+    fn only_a_finished_render_triggers_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("output")).unwrap();
+        let status = |state: &str, at: &str| StatusFile {
+            state: state.into(),
+            updated_at: at.into(),
+            ..Default::default()
+        };
+        fs::write(dir.path().join("status.json"), r#"{"state":"completed","updatedAt":"1"}"#).unwrap();
+        let mut monitor = RenderMonitor::new(dir.path());
+        assert!(!monitor.just_finished(dir.path(), &status("completed", "1")), "was already done");
+        assert!(!monitor.just_finished(dir.path(), &status("rendering", "2")));
+        fs::write(dir.path().join("output/a.mp4"), "x").unwrap();
+        assert!(!monitor.just_finished(dir.path(), &status("rendering", "3")), "still writing");
+        assert!(monitor.just_finished(dir.path(), &status("completed", "4")));
+        assert!(!monitor.just_finished(dir.path(), &status("completed", "5")), "only a status edit");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(dir.path().join("output/b.mp4"), "x").unwrap();
+        assert!(monitor.just_finished(dir.path(), &status("completed", "6")), "second render");
+    }
+}
