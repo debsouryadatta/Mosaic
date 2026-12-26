@@ -1,0 +1,928 @@
+/*
+ * Wave 2B: Storage, Selected, Outputs, Agent Activity, Health, Settings and the overlays.
+ *
+ * This file loads before app.css. A rule that overrides an app.css class needs two classes.
+ */
+
+/* ---------- Shared ---------- */
+
+:is(.theater, .modal, .prompt-sheet):focus-visible {
+  outline: none;
+}
+
+.split > .page {
+  min-width: 0;
+}
+
+.spec-row {
+  display: contents;
+}
+
+:is(.btn-quiet, .btn-icon, .link).is-armed {
+  color: var(--text-primary);
+  font-weight: var(--weight-medium);
+}
+
+.btn-icon.is-armed {
+  width: auto;
+  padding: 0 9px;
+  background: var(--active-bg);
+}
+
+/* The least permanent bucket is an outline, so four buckets stay apart without color. */
+:is(.storage-segment, .legend-swatch).tone-hollow {
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--text-tertiary);
+}
+
+.storage-segment {
+  min-width: 3px;
+}
+
+.legend-value {
+  color: var(--text-primary);
+}
+
+.confirm-bar {
+  scroll-margin: 24px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 20px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--surface-1);
+  animation: fade-in 0.14s ease-out;
+}
+
+.confirm-text {
+  flex: 1;
+  min-width: 0;
+  padding-right: 14px;
+  text-wrap: pretty;
+}
+
+/* ---------- Storage ---------- */
+
+.storage-page {
+  width: 100%;
+  max-width: 860px;
+  margin: 0 auto;
+}
+
+.page-subtitle.storage-badge {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.storage-hero {
+  margin-top: 36px;
+}
+
+.storage-total {
+  font-size: 40px;
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.03em;
+  line-height: 48px;
+}
+
+.group.storage-purge {
+  margin-top: 28px;
+}
+
+.storage-purge .confirm-bar {
+  border-top: 0;
+}
+
+.storage-card + .storage-card {
+  margin-top: 16px;
+}
+
+.storage-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 18px 20px;
+}
+
+.storage-card-text {
+  min-width: 0;
+}
+
+.storage-card-text .group-row-title {
+  font-size: var(--text-base);
+}
+
+.storage-card-text code {
+  margin-left: 8px;
+  font-weight: 400;
+}
+
+.progress.storage-cap {
+  height: 3px;
+  margin: 0 20px 20px;
+}
+
+.storage-entry > svg {
+  color: var(--text-secondary);
+}
+
+.storage-name {
+  flex: 0 1 auto;
+}
+
+.storage-size {
+  flex: none;
+  margin-left: auto;
+}
+
+.storage-actions {
+  display: flex;
+  flex: none;
+  justify-content: flex-end;
+  gap: 2px;
+  min-width: 88px;
+}
+
+.storage-more {
+  justify-content: center;
+  width: 100%;
+  height: 40px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.storage-more:hover {
+  background: var(--hover-bg);
+  color: var(--text-primary);
+}
+
+.storage-more:focus-visible {
+  outline-offset: -3px;
+}
+
+.storage-empty {
+  padding: 14px 20px 16px;
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+/* ---------- Selected ---------- */
+
+.copy-scale {
+  height: 2px;
+  margin-top: 24px;
+  overflow: hidden;
+  border-radius: 1px;
+  background: var(--border-default);
+}
+
+.copy-scale > span {
+  display: block;
+  min-width: 2px;
+  height: 100%;
+  background: var(--text-primary);
+  transition: width 0.6s ease;
+}
+
+.card-grid.copy-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.media-tile.copy-tile {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.copy-tile > svg {
+  color: var(--text-tertiary);
+}
+
+.copy-tile[aria-pressed='true'] {
+  box-shadow:
+    0 0 0 3px var(--app-bg),
+    0 0 0 5px var(--text-primary);
+}
+
+/* Labels over photos stay white in every theme, like .tile-duration. */
+.shot-index {
+  position: absolute;
+  top: 7px;
+  left: 10px;
+  color: #ffffff;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--weight-semibold);
+  line-height: 18px;
+  text-shadow:
+    0 0 2px rgba(0, 0, 0, 0.55),
+    0 1px 8px rgba(0, 0, 0, 0.75);
+}
+
+.tile-highlights {
+  position: absolute;
+  right: 10px;
+  bottom: 5px;
+  left: 10px;
+  height: 2px;
+  border-radius: 1px;
+  background: rgba(255, 255, 255, 0.28);
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+
+.media-card:is(:hover, :focus-within, .is-active) .tile-highlights {
+  opacity: 1;
+}
+
+.tile-highlights i {
+  position: absolute;
+  top: 0;
+  height: 2px;
+  border-radius: 1px;
+  background: #ffffff;
+}
+
+.copy-size {
+  flex: none;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
+
+.link.copy-play {
+  gap: 5px;
+}
+
+.media-card.is-active .media-card-actions {
+  opacity: 1;
+}
+
+.media-card.is-active .media-card-caption {
+  opacity: 0;
+}
+
+.empty-state.copy-empty {
+  min-height: 60%;
+}
+
+.copy-empty > svg {
+  color: var(--text-secondary);
+}
+
+/* ---------- Video stage ---------- */
+
+.theater-stage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  padding: 8px 32px;
+}
+
+.stage-host {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.stage-fit {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  container-type: size;
+}
+
+/* --ratio is width / height. The frame grows until it meets either edge. */
+.stage-frame {
+  position: relative;
+  flex: none;
+  width: min(100cqw, calc(100cqh * var(--ratio)));
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--surface-1);
+  aspect-ratio: var(--ratio);
+}
+
+.stage-frame > :is(video, img) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.stage-frame.is-cropped > video {
+  object-fit: cover;
+}
+
+.stage-error {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.corner-guides {
+  position: absolute;
+  inset: 5%;
+  pointer-events: none;
+}
+
+/* Reels and Shorts cover the top and bottom of vertical video with their own controls. */
+.corner-guides.is-vertical {
+  inset: 14% 6.5% 35%;
+}
+
+.corner-guides i {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  border: solid rgba(255, 255, 255, 0.8);
+  border-width: 1px 0 0 1px;
+  filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.6));
+}
+
+.corner-guides i:nth-child(1) {
+  top: 0;
+  left: 0;
+}
+
+.corner-guides i:nth-child(2) {
+  top: 0;
+  right: 0;
+  transform: rotate(90deg);
+}
+
+.corner-guides i:nth-child(3) {
+  right: 0;
+  bottom: 0;
+  transform: rotate(180deg);
+}
+
+.corner-guides i:nth-child(4) {
+  bottom: 0;
+  left: 0;
+  transform: rotate(270deg);
+}
+
+.timeline-highlight {
+  z-index: 1;
+  min-width: 5px;
+}
+
+.timeline-playhead {
+  z-index: 2;
+}
+
+.transport-time {
+  color: var(--text-primary);
+}
+
+/* ---------- Preview theater ---------- */
+
+/* Leaves the titlebar reachable, so the window can still be dragged. */
+.theater-backdrop.is-window {
+  position: fixed;
+  inset: var(--titlebar-height) 0 var(--statusbar-height);
+  padding: 8px 22px;
+}
+
+.theater-title {
+  flex: 0 1 auto;
+  margin: 0 8px 0 4px;
+  font-size: var(--text-md);
+  font-weight: var(--weight-medium);
+}
+
+.theater-tools {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.theater-index {
+  min-width: 56px;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.theater-tools .btn-quiet {
+  margin: 0 2px 0 12px;
+}
+
+.inspector-label {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 400;
+}
+
+.inspector-reason {
+  margin-top: 6px;
+  text-wrap: pretty;
+}
+
+.highlight-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.chip.highlight-chip {
+  justify-content: flex-start;
+  width: 100%;
+  height: 32px;
+  border-radius: 9px;
+}
+
+.highlight-chip .truncate {
+  flex: 1;
+  text-align: right;
+}
+
+.inspector-decision {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.inspector-decision .input {
+  grid-column: 1 / -1;
+}
+
+.inspector-specs {
+  margin-top: auto;
+}
+
+.inspector-specs .spec-list {
+  margin-top: 10px;
+}
+
+/* ---------- Outputs ---------- */
+
+.output-rail.is-slim {
+  width: 224px;
+  padding-bottom: 12px;
+}
+
+.output-rail-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 6px 8px 12px;
+}
+
+.output-shape {
+  flex: none;
+  width: 32px;
+  height: 18px;
+  margin: 0;
+  border-radius: 3px;
+  background: var(--surface-2);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.output-shape.is-vertical {
+  width: 18px;
+  height: 32px;
+  margin: 0 7px;
+}
+
+.output-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.output-name {
+  font-size: var(--text-md);
+  font-weight: 500;
+}
+
+.output-meta {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  line-height: 17px;
+}
+
+.output-specs {
+  margin-top: auto;
+  padding: 12px 8px 0;
+}
+
+.output-specs .spec-list {
+  margin-top: 6px;
+}
+
+.output-player[data-theme] {
+  background: var(--app-bg);
+  color: var(--text-primary);
+}
+
+.output-bar {
+  display: grid;
+  flex: none;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 16px;
+  height: 56px;
+  padding: 0 24px;
+}
+
+.output-title {
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.output-tools {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.output-tools:last-child {
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.output-tools:last-child .btn {
+  margin-left: 6px;
+}
+
+/* ---------- Agent activity ---------- */
+
+.page-header.agent-header {
+  margin-bottom: 28px;
+}
+
+.card h2 {
+  font-size: 16px;
+  font-weight: var(--weight-semibold);
+}
+
+.card > .btn {
+  margin-top: 20px;
+}
+
+.agent-live {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+
+.agent-note {
+  margin-top: 6px;
+  color: var(--text-secondary);
+}
+
+.agent-coverage {
+  margin: 14px 0 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.coverage {
+  max-height: 320px;
+  margin-top: 10px;
+  overflow-y: auto;
+}
+
+.coverage-value {
+  text-align: right;
+}
+
+.progress.agent-temp {
+  margin-top: 20px;
+}
+
+.agent-temp-footer {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-top: 22px;
+  font-size: var(--text-md);
+}
+
+.lifecycle {
+  display: flex;
+  align-items: center;
+  margin-right: auto;
+  color: var(--text-secondary);
+}
+
+.lifecycle li {
+  display: flex;
+  align-items: center;
+}
+
+.lifecycle svg {
+  margin: 0 7px;
+  color: var(--text-tertiary);
+}
+
+.lifecycle [aria-current] {
+  color: var(--text-primary);
+  font-weight: var(--weight-medium);
+}
+
+/* ---------- Health ---------- */
+
+.health-page {
+  padding-top: 24px;
+}
+
+.group.health-group {
+  margin-top: 28px;
+}
+
+.group-row.health-row {
+  min-height: 54px;
+}
+
+.group-row.health-row.is-open {
+  padding-top: 14px;
+}
+
+.health-row:hover {
+  background: var(--hover-bg);
+}
+
+.health-detail {
+  flex: 1 1 0;
+}
+
+.health-row .health-status {
+  min-width: 92px;
+}
+
+.install-command {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--text-md);
+}
+
+.install-command code {
+  padding: 3px 7px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+}
+
+.health-more .selectable {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.health-more > .link {
+  flex: none;
+  align-self: flex-start;
+}
+
+.health-summary {
+  margin-top: 18px;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+  text-align: center;
+}
+
+/* ---------- Settings ---------- */
+
+.settings-rail {
+  flex: none;
+  width: 190px;
+  padding: 34px 10px;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.settings-column {
+  max-width: 600px;
+  margin: 0 auto;
+}
+
+.page-title.settings-title {
+  margin-bottom: 26px;
+}
+
+.theme-grid.settings-themes {
+  margin-bottom: 32px;
+}
+
+.theme-hex {
+  display: block;
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+
+.settings-detail {
+  flex: 1 1 0;
+}
+
+.settings-cap {
+  min-width: 54px;
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.settings-locked {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.settings-note,
+.settings-link {
+  margin-top: 16px;
+  font-size: var(--text-md);
+}
+
+.settings-note {
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+
+/* ---------- Copy Prompt sheet ---------- */
+
+.scrim.sheet-scrim {
+  align-items: stretch;
+  justify-content: flex-end;
+  padding: 0;
+}
+
+.prompt-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  width: 430px;
+  padding: 24px;
+  overflow-y: auto;
+  border-left: 1px solid var(--border-default);
+  background: var(--popover-bg);
+  box-shadow: var(--shadow-popover);
+  animation: drawer-in 0.22s var(--ease-out);
+}
+
+.prompt-sheet .prompt-text {
+  flex: 1;
+  margin: 0;
+}
+
+.btn.prompt-open {
+  margin-top: 16px;
+}
+
+.revision-field {
+  display: grid;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.revision-field .textarea {
+  color: var(--text-primary);
+}
+
+.prompt-footer {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.prompt-filter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.prompt-copy {
+  min-width: 128px;
+}
+
+/* ---------- Read-only sheet ---------- */
+
+.guarantee-list {
+  display: grid;
+  gap: 18px;
+  margin: 24px 0;
+}
+
+.guarantee-list li {
+  display: flex;
+  gap: 14px;
+}
+
+.guarantee-list svg {
+  margin-top: 1px;
+  color: var(--text-secondary);
+}
+
+/* ---------- Command palette ---------- */
+
+/* Tall enough to show every default command, including the theme switcher. */
+.palette .palette-list {
+  max-height: 420px;
+}
+
+.palette-detail {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+  font-variant-numeric: tabular-nums;
+}
+
+.palette-themes {
+  display: flex;
+  gap: 2px;
+  margin-left: auto;
+}
+
+.palette-themes button {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.palette-themes button:hover {
+  color: var(--text-primary);
+}
+
+.palette-themes button[aria-pressed='true'] {
+  color: var(--text-primary);
+  font-weight: var(--weight-semibold);
+}
+
+.shortcut-list > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 34px;
+  padding: 0 12px;
+}
+
+/* ---------- Toast ---------- */
+
+.toast.toast-corner {
+  right: 20px;
+  left: auto;
+  white-space: normal;
+  transform: none;
+  animation-name: toast-in;
+}
+
+/* Keeps the Copy Prompt button clear. */
+.toast.toast-corner.is-beside-sheet {
+  right: 450px;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+
+/* ---------- Responsive ---------- */
+
+@media (max-width: 1120px) {
+  .card-grid.copy-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .page-header.copy-header {
+    flex-wrap: wrap;
+    gap: 16px 24px;
+  }
+
+  /* No room to center the framing controls between the name and the actions. */
+  .output-bar {
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 8px;
+    padding: 0 16px;
+  }
+}

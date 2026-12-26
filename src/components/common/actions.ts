@@ -1,0 +1,202 @@
+/** Cross-view hand-offs and derived data for the Wave 2B views. */
+import type { PromptContext } from '../../lib/prompts';
+import {
+  getMosaicStore,
+  resolveTheme,
+  selectActiveDevice,
+  selectPickCounts,
+  type MosaicState,
+} from '../../store/useMosaicStore';
+import type {
+  BridgeInfo,
+  MediaItem,
+  MediaKind,
+  OutputFile,
+  SelectionFile,
+  SelectionItem,
+  StorageBucketInfo,
+  StorageEntry,
+  StorageInventory,
+  ThemePreset,
+} from '../../types/mosaic';
+
+/* ---------- Theme ---------- */
+
+export const THEMES: readonly { id: ThemePreset; label: string; short: string; hex: string }[] = [
+  { id: 'dark-pure', label: 'Pure Black', short: 'Black', hex: '#000000' },
+  { id: 'dark-carbon', label: 'Soft Carbon', short: 'Carbon', hex: '#0B0B0C' },
+  { id: 'light-pure', label: 'Pure White', short: 'White', hex: '#FFFFFF' },
+  { id: 'light-paper', label: 'Soft Paper', short: 'Paper', hex: '#F7F7F5' },
+];
+
+export function chooseTheme(theme: ThemePreset): void {
+  const { settings, updateSettings } = getMosaicStore();
+  // While matching macOS, the light or dark sibling of the chosen preset could show instead.
+  const matchSystemAppearance =
+    settings.matchSystemAppearance && resolveTheme({ ...settings, theme }) === theme;
+  void updateSettings({ theme, matchSystemAppearance });
+}
+
+/* ---------- Outputs ---------- */
+
+let requestedOutput: string | null = null;
+
+/** Path of the output to show first. Remembered while the user visits other views. */
+export const getRequestedOutput = () => requestedOutput;
+
+export function rememberOutput(path: string | null): void {
+  requestedOutput = path;
+}
+
+export function openOutput(path: string): void {
+  rememberOutput(path);
+  getMosaicStore().setActiveView('outputs');
+}
+
+export const entryPath = (bucket: StorageBucketInfo, entry: StorageEntry) =>
+  `${bucket.path}/${entry.relativePath}`;
+
+/** Path of an output inside `output/`, as `deleteStorageEntry` expects it. */
+export function outputRelativePath(output: OutputFile, storage: StorageInventory | null): string {
+  const root = storage && `${storage.outputs.path}/`;
+  if (root && output.path.startsWith(root)) return output.path.slice(root.length);
+  const marker = output.path.lastIndexOf('/output/');
+  return marker >= 0 ? output.path.slice(marker + '/output/'.length) : output.name;
+}
+
+/* ---------- Copy Prompt ---------- */
+
+export interface Revision {
+  /** Path relative to the workspace, e.g. `output/Reel_v2.mp4`. */
+  file: string;
+  atSec: number;
+}
+
+let requestedRevision: Revision | null = null;
+
+export const getRequestedRevision = () => requestedRevision;
+
+export function clearRequestedRevision(): void {
+  requestedRevision = null;
+}
+
+/** Opens the Copy Prompt sheet with a revision request for one render. */
+export function openRevision(revision: Revision): void {
+  requestedRevision = revision;
+  getMosaicStore().setShowCopyPrompt(true);
+}
+
+/** Describes what the library shows now, or null when no device is open. */
+export function describeScope(state: MosaicState): string | null {
+  const device = selectActiveDevice(state);
+  if (!device) return null;
+  return state.browseMode === 'folders' && state.activeFolderPath
+    ? `${device.name}, folder ${state.activeFolderPath}`
+    : device.name;
+}
+
+export function promptContext(state: MosaicState, filterScope: string | null = null): PromptContext {
+  return {
+    workspacePath: state.workspace?.path ?? '',
+    deviceNames: state.devices
+      .filter(({ status }) => status === 'ready' || status === 'mtp_fallback')
+      .map(({ name }) => name),
+    approvedCount: selectPickCounts(state).selected,
+    filterScope,
+  };
+}
+
+/* ---------- Copied originals ---------- */
+
+const KIND_BY_EXTENSION: Record<string, MediaKind> = Object.fromEntries([
+  ...['mov', 'mp4', 'm4v', 'avi', 'mkv', 'webm', '3gp', 'mts'].map((ext) => [ext, 'video']),
+  ...['heic', 'heif', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'tif', 'tiff', 'dng'].map((ext) => [
+    ext,
+    'photo',
+  ]),
+]);
+
+export interface LocalCopy {
+  entry: StorageEntry;
+  pick: SelectionItem | null;
+  /** Plays the copy on this Mac. Null when the file is not a photo or video. */
+  media: MediaItem | null;
+}
+
+interface LocalCopySources {
+  storage: StorageInventory | null;
+  selection: SelectionFile | null;
+  /** The loaded library, for thumbnails and technical details. */
+  library: readonly MediaItem[];
+  bridge: BridgeInfo | null;
+}
+
+const PULLED_FOLDER = 'selected_media/';
+
+/** Path inside `selected_media/`, from either a relative or an absolute pulled path. */
+function pulledEntryPath(pick: SelectionItem): string | null {
+  const path = pick.pulledLocalPath;
+  if (!path) return null;
+  const at = path.lastIndexOf(PULLED_FOLDER);
+  return at >= 0 ? path.slice(at + PULLED_FOLDER.length) : path;
+}
+
+function deviceThumbUrl(pick: SelectionItem, bridge: BridgeInfo | null): string {
+  if (!bridge) return '';
+  const path = pick.relativePath.split('/').map(encodeURIComponent).join('/');
+  const token = encodeURIComponent(bridge.token);
+  return `${bridge.baseUrl}/thumb/${encodeURIComponent(pick.deviceId)}/${path}?token=${token}`;
+}
+
+/** Joins the files in `selected_media/` with the picks they came from, in storyboard order. */
+export function listLocalCopies({
+  storage,
+  selection,
+  library,
+  bridge,
+}: LocalCopySources): LocalCopy[] {
+  const picks = new Map<string, SelectionItem>();
+  for (const pick of selection?.items ?? []) {
+    const path = pulledEntryPath(pick);
+    if (path) picks.set(path, pick);
+  }
+  const originals = new Map(library.map((item) => [item.id, item]));
+
+  const copies = (storage?.selectedMedia.entries ?? [])
+    .filter((entry) => entry.kind === 'file')
+    .map((entry): LocalCopy => {
+      const pick = picks.get(entry.relativePath) ?? null;
+      const original = pick ? originals.get(pick.mediaId) : undefined;
+      const ext = entry.name.split('.').pop()?.toLowerCase() ?? '';
+      const kind = pick?.kind || KIND_BY_EXTENSION[ext];
+      if (!kind || !entry.streamUrl) return { entry, pick, media: null };
+
+      const media: MediaItem = {
+        mimeType: '',
+        ...original,
+        id: pick?.mediaId ?? `local:${entry.relativePath}`,
+        deviceId: pick?.deviceId ?? '',
+        relativePath: entry.relativePath,
+        folderPath: 'selected_media',
+        filename: entry.name,
+        kind,
+        ext,
+        sizeBytes: entry.bytes,
+        modifiedAt: entry.modifiedAt,
+        durationSec: pick?.durationSec ?? original?.durationSec,
+        thumbUrl:
+          original?.thumbUrl ??
+          (pick ? deviceThumbUrl(pick, bridge) : kind === 'photo' ? entry.streamUrl : ''),
+        streamUrl: entry.streamUrl,
+      };
+      return { entry, pick, media };
+    });
+
+  const order = (copy: LocalCopy) => copy.pick?.order ?? Infinity;
+  return copies.sort((a, b) =>
+    order(a) === order(b) ? a.entry.name.localeCompare(b.entry.name) : order(a) - order(b),
+  );
+}
+
+/** True when a media item plays from this Mac instead of a device. */
+export const isLocalCopy = (media: MediaItem) => media.streamUrl.includes('/local/file?');
