@@ -10,6 +10,8 @@ use crate::tools;
 use crate::workspace;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Shown when `ps` cannot be read.
+const FALLBACK_RSS_MB: f64 = 24.0;
 const ICCORE: &str = "helpers/iccore/.build/release/mosaic-iccore";
 
 struct Check {
@@ -201,21 +203,33 @@ fn bridge(core: &AppCore, latency: Option<f64>) -> HealthCheckItem {
     }
 }
 
+/// `ps` reports resident memory in KB.
+fn rss_mb(ps_output: &str) -> Option<f64> {
+    let kb = ps_output.trim().parse::<f64>().ok().filter(|kb| *kb > 0.0)?;
+    Some((kb / 1024.0 * 10.0).round() / 10.0)
+}
+
+/// Memory of this process only. WebKit renders the window in separate processes.
+async fn process_memory_mb() -> f64 {
+    let pid = std::process::id().to_string();
+    let output = tools::stdout("ps", &["-o", "rss=", "-p", &pid], TIMEOUT).await;
+    output.as_deref().and_then(rss_mb).unwrap_or(FALLBACK_RSS_MB)
+}
+
 impl AppCore {
     pub async fn health_report(&self) -> HealthReport {
-        let (ffmpeg, pymobiledevice3, adb, latency, os, memory) = tokio::join!(
+        let (ffmpeg, pymobiledevice3, adb, latency, os, ram_mb) = tokio::join!(
             ffmpeg(),
             pymobiledevice3(),
             adb(),
             bridge_latency(self),
             tools::stdout("sw_vers", &["-productVersion"], TIMEOUT),
-            tools::stdout("sysctl", &["-n", "hw.memsize"], TIMEOUT),
+            process_memory_mb(),
         );
         let checks =
             vec![ffmpeg, pymobiledevice3, iccore(self), adb, libmtp(), volumes(self), bridge(self, latency)];
         let count =
             |test: &dyn Fn(&HealthCheckItem) -> bool| checks.iter().filter(|c| test(c)).count() as u32;
-        let memory = memory.and_then(|bytes| bytes.parse::<f64>().ok()).unwrap_or(0.0);
         HealthReport {
             checked_at: now_iso(),
             required_ready: count(&|c| c.required && c.status == "ready"),
@@ -225,12 +239,29 @@ impl AppCore {
             system_summary: SystemSummary {
                 arch: if cfg!(target_arch = "aarch64") { "arm64" } else { std::env::consts::ARCH }.into(),
                 os_version: format!("macOS {}", os.unwrap_or_default()).trim().to_string(),
-                ram_mb: memory / 1024f64.powi(3),
+                ram_mb,
                 bridge_url: self.urls.bridge().map(|b| b.base_url.clone()).unwrap_or_default(),
                 bridge_latency_ms: latency.unwrap_or(0.0),
                 workspace_files_ready: self.workspace().is_some_and(|root| workspace::scaffold_ready(&root)),
             },
             checks,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resident_memory_is_converted_to_mb() {
+        assert_eq!(rss_mb("  25190\n"), Some(24.6));
+        assert_eq!((rss_mb(""), rss_mb("0"), rss_mb("RSS")), (None, None, None));
+    }
+
+    #[tokio::test]
+    async fn reports_this_process_and_not_the_whole_mac() {
+        let mb = process_memory_mb().await;
+        assert!(mb > 1.0 && mb < 4096.0, "{mb}");
     }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::cache::ThumbCache;
 use crate::daemon::HelperDaemon;
@@ -111,13 +111,11 @@ impl AppCore {
                     cache,
                     thumbs: Thumbnailer::new(paths.cache_dir.join("scratch")),
                     urls: urls.clone(),
-                    // The device list is unchanged, but listings now have more to show.
-                    on_probed: Arc::new(move || {
-                        let Some(core) = probed.upgrade() else { return };
-                        tokio::spawn(async move {
-                            let devices = core.devices.list().await;
-                            core.send("devices:updated", serde_json::to_value(devices).unwrap_or_default());
-                        });
+                    // Sent directly: `emit` would drop the second event for the same device.
+                    on_probed: Arc::new(move |device_id| {
+                        if let Some(core) = probed.upgrade() {
+                            core.send("media:updated", json!({ "deviceId": device_id }));
+                        }
                     }),
                     snapshot: RwLock::default(),
                     thumb_locks: (0..256).map(|_| tokio::sync::Mutex::default()).collect(),

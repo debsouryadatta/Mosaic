@@ -40,8 +40,9 @@ Use the first of these that exists, and call it by that path from then on:
 
 1. `media-bridge` on `PATH`
 2. `../scripts/media-bridge` (the default workspace sits inside the Mosaic folder)
+3. `/Applications/Mosaic.app/Contents/Resources/scripts/media-bridge`
 
-If neither exists, ask the user where Mosaic is installed. Run commands from this folder, or pass
+If none exists, ask the user where Mosaic is installed. Run commands from this folder, or pass
 `--workspace <this folder>`. It works whether or not the Mosaic app is open.
 
 Every command prints JSON. A failure prints `{"ok": false, "error", "message"}` and exits non-zero; read the

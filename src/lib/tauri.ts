@@ -122,6 +122,8 @@ export const revealInFinder = (path: string) => nativeOnly<void>('reveal_in_find
 
 export interface MosaicEventPayloads {
   'devices:updated': DeviceInfo[];
+  /** Clip details arrived after a listing had already returned. */
+  'media:updated': { deviceId: string };
   'selection:updated': SelectionFile;
   'status:updated': StatusFile;
   'outputs:updated': OutputFile[];
@@ -138,6 +140,10 @@ async function on<K extends keyof MosaicEventPayloads>(
 
 export const onDevicesUpdated = (handler: (devices: DeviceInfo[]) => void) =>
   on('devices:updated', handler);
+
+export const onMediaUpdated = (
+  handler: (payload: MosaicEventPayloads['media:updated']) => void,
+) => on('media:updated', handler);
 
 export const onSelectionUpdated = (handler: (selection: SelectionFile) => void) =>
   on('selection:updated', handler);

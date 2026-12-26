@@ -305,7 +305,7 @@ pub struct OutputFile {
 pub struct SystemSummary {
     pub arch: String,
     pub os_version: String,
-    /// Named `ramMb` by the contract, but the contract's value (`24.0`) is in GB.
+    /// Resident memory of the Mosaic process, in MB.
     pub ram_mb: f64,
     pub bridge_url: String,
     pub bridge_latency_ms: f64,

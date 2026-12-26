@@ -405,6 +405,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_metadata_announces_its_device_every_time() {
+        let app = App::start().await;
+        let device = app.add_device().await;
+        let announced = || {
+            let events = app.events.lock().unwrap();
+            events.iter().filter(|(e, p)| e == "media:updated" && p == &json!({ "deviceId": device })).count()
+        };
+        for round in 0..2 {
+            let slow = app.core.devices.prober.hold().await;
+            app.core.devices.media(&device, None).await.unwrap();
+            assert_eq!(announced(), round, "nothing to announce while probing");
+            drop(slow);
+            for _ in 0..100 {
+                if announced() > round {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert_eq!(announced(), round + 1);
+            // The clip is not a real video, so it can be probed again.
+            app.core.devices.prober.forget_failures();
+        }
+    }
+
+    #[tokio::test]
     async fn local_files_stay_inside_their_bucket() {
         let app = App::start().await;
         let ws = app.open_workspace().await;
@@ -677,6 +702,13 @@ mod tests {
         make(&["testsrc=size=360x640:rate=30:duration=2", "-pix_fmt", "yuv420p"], "clip.mp4");
         make(&["testsrc=size=900x600:rate=1:duration=1", "-frames:v", "1"], "photo.png");
         let device = app.core.devices.volumes.add_local_folder(FsPath::new(&folder)).await.unwrap().id;
+
+        // A slow device answers without durations first, then announces them.
+        let slow = app.core.devices.prober.hold().await;
+        let early = app.core.devices.media(&device, None).await.unwrap();
+        assert!(early.iter().all(|item| item.duration_sec.is_none()));
+        drop(slow);
+        app.wait_for("media:updated", |payload| payload["deviceId"] == device.as_str()).await;
 
         let items = app.core.devices.media(&device, None).await.unwrap();
         let clip = items.iter().find(|i| i.kind == "video").unwrap();

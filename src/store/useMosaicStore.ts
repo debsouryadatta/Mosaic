@@ -234,6 +234,9 @@ function restoreCachedTheme(): void {
 
 /* ---------- Devices, folders, media ---------- */
 
+/** True when a media item plays from this Mac instead of a device. */
+export const isLocalCopy = (media: MediaItem): boolean => media.streamUrl.includes('/local/file?');
+
 const isBrowsable = (device: DeviceInfo) =>
   device.status === 'ready' || device.status === 'mtp_fallback';
 
@@ -245,7 +248,8 @@ function firstLeafFolder(folders: FolderNode[]): string | null {
   return folders[0]?.path ?? null;
 }
 
-async function loadMedia(): Promise<void> {
+/** A silent load keeps the current list on screen, and ignores errors while there is one. */
+async function loadMedia({ silent = false } = {}): Promise<void> {
   const device = selectActiveDevice(store);
   const isCurrent = claim('media');
   if (!device || !isBrowsable(device)) {
@@ -253,16 +257,23 @@ async function loadMedia(): Promise<void> {
     return;
   }
   const folderPath = store.browseMode === 'folders' ? store.activeFolderPath : null;
-  setState({ loadingMedia: true, mediaError: null });
+  if (!silent) setState({ loadingMedia: true, mediaError: null });
   try {
     const media = await api.listDeviceMedia(device.id, folderPath);
     if (isCurrent()) setState({ media, loadingMedia: false });
   } catch (error) {
+    // A silent load can replace a visible one that was still running, and then has to report for it.
+    if (!isCurrent() || (silent && !store.loadingMedia)) return;
     // Shown in place by the library, so no toast.
-    if (isCurrent()) {
-      setState({ media: [], loadingMedia: false, mediaError: api.toErrorMessage(error) });
-    }
+    setState({ media: [], loadingMedia: false, mediaError: api.toErrorMessage(error) });
   }
+}
+
+/** Picks up durations and formats that were read after the list was first shown. */
+function applyMediaUpdate(deviceId: string): void {
+  if (deviceId !== store.activeDeviceId) return;
+  // Without a list on screen or on its way, the next load brings the new details anyway.
+  if (store.media.length > 0 || store.loadingMedia) void loadMedia({ silent: true });
 }
 
 /** Loads what the active device and browse mode need. */
@@ -291,9 +302,12 @@ function applyDevices(devices: DeviceInfo[]): void {
   const previous = selectActiveDevice(store);
   setState({ devices });
 
+  // A copy on this Mac keeps playing without the device it came from.
   const preview = store.previewMedia;
-  const previewDevice = preview && devices.find((device) => device.id === preview.deviceId);
-  if (preview && (!previewDevice || !isBrowsable(previewDevice))) closePreview();
+  if (preview && !isLocalCopy(preview)) {
+    const source = devices.find((device) => device.id === preview.deviceId);
+    if (!source || !isBrowsable(source)) closePreview();
+  }
 
   const current = selectActiveDevice(store);
   if (!current || current.status === 'disconnected') {
@@ -774,6 +788,7 @@ async function subscribeToEvents(): Promise<void> {
       claim('devices');
       applyDevices(devices);
     }),
+    api.onMediaUpdated(({ deviceId }) => applyMediaUpdate(deviceId)),
     api.onSelectionUpdated((selection) => {
       claim('selection');
       applySelection(selection);

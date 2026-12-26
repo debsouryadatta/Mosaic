@@ -215,8 +215,8 @@ pub struct DeviceManager {
     pub cache: Arc<ThumbCache>,
     pub thumbs: Thumbnailer,
     pub urls: Arc<Urls>,
-    /// Called when metadata arrives after a listing already returned.
-    pub on_probed: Arc<dyn Fn() + Send + Sync>,
+    /// Called with the device id when metadata arrives after a listing already returned.
+    pub on_probed: Arc<dyn Fn(&str) + Send + Sync>,
     pub snapshot: RwLock<Option<Vec<DeviceInfo>>>,
     /// Keeps parallel requests for one thumbnail from rendering it twice.
     pub thumb_locks: Vec<tokio::sync::Mutex<()>>,
@@ -290,10 +290,10 @@ impl DeviceManager {
             .collect();
         if let Some(mut batch) = self.prober.spawn_batch(jobs) {
             if tokio::time::timeout(PROBE_GRACE, &mut batch).await.is_err() {
-                let notify = self.on_probed.clone();
+                let (notify, device_id) = (self.on_probed.clone(), device_id.to_string());
                 tokio::spawn(async move {
                     let _ = batch.await;
-                    notify();
+                    notify(&device_id);
                 });
             }
         }

@@ -15,6 +15,7 @@ use crate::tools;
 
 const PARALLEL: usize = 3;
 /// Upper bound for one listing's batch, so opening a huge library never queues hours of USB reads.
+/// The app lists again after each batch, so the rest follows only while the device stays open.
 pub const MAX_BATCH: usize = 500;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -127,6 +128,12 @@ impl Prober {
         let result = ffprobe(input).await;
         lock(&self.results).insert(key.to_string(), result.clone());
         result
+    }
+
+    /// Blocks all probing until dropped, to stand in for a slow device.
+    #[cfg(test)]
+    pub async fn hold(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.permits.acquire_many(PARALLEL as u32).await.unwrap()
     }
 
     /// Runs the jobs in the background, skipping ones already cached or queued. Returns `None`

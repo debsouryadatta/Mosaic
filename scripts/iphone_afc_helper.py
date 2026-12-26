@@ -22,7 +22,7 @@ import shutil
 import sys
 from importlib.util import find_spec
 
-PYTHON_FALLBACK = "/Users/debsouryadatta/.local/share/uv/tools/pymobiledevice3/bin/python"
+PYTHON_FALLBACK = os.path.expanduser("~/.local/share/uv/tools/pymobiledevice3/bin/python")
 
 
 def _ensure_runtime() -> None:
@@ -1026,7 +1026,15 @@ def create_app(manager: DeviceManager, port: int, token: str) -> Any:
     return TokenGuard(app, token)
 
 
+async def stop_with_parent(server: uvicorn.Server, parent: int) -> None:
+    """Mosaic stops this helper when it quits. This covers a crash or a force quit."""
+    while os.getppid() == parent:
+        await asyncio.sleep(1)
+    server.should_exit = True
+
+
 async def serve(port: int, token: str, include_network: bool) -> None:
+    parent = os.getppid()
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", port))
@@ -1043,9 +1051,11 @@ async def serve(port: int, token: str, include_network: bool) -> None:
     listener.listen(128)  # Connections queue from here on, so the ready line below is truthful.
     ready = {"event": "ready", "baseUrl": f"http://127.0.0.1:{port}", "port": port, "token": token}
     print(json.dumps(ready), flush=True)
+    watch = asyncio.create_task(stop_with_parent(server, parent))
     try:
         await server.serve(sockets=[listener])
     finally:
+        watch.cancel()
         await manager.close()
 
 

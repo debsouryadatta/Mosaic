@@ -26,7 +26,7 @@ SCRIPTS = Path(__file__).resolve().parent.parent
 HELPER = SCRIPTS / "iphone_afc_helper.py"
 FAKE = SCRIPTS / "tests" / "fake_iphone.py"
 BRIDGE = SCRIPTS / "media-bridge"
-PYTHON = "/Users/debsouryadatta/.local/share/uv/tools/pymobiledevice3/bin/python"
+PYTHON = os.path.expanduser("~/.local/share/uv/tools/pymobiledevice3/bin/python")
 MOV, HEIC = "DCIM/100APPLE/IMG_0001.MOV", "DCIM/100APPLE/IMG_0001.HEIC"
 PORTRAIT, SHORT = "DCIM/101APPLE/IMG_0001.MOV", "DCIM/101APPLE/IMG_0003.MP4"
 READ_OPCODES = {"0x3", "0xa", "0xd", "0x14", "0x27"}  # READ_DIR, GET_FILE_INFO, FILE_OPEN, FILE_CLOSE, pread
@@ -278,6 +278,37 @@ class HelperServer(PhoneCase):
         with ThreadPoolExecutor(12) as pool:
             bodies = list(pool.map(lambda _: self.server.request("GET", stream_path(PORTRAIT))[1], range(24)))
         self.assertTrue(all(body == data for body in bodies))
+
+
+class ParentExit(unittest.TestCase):
+    def test_helper_stops_when_its_parent_is_killed(self):
+        # The parent starts the helper, reports its pid and hangs, like an app that is force quit.
+        script = (
+            "import subprocess, sys, time\n"
+            "child = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE)\n"
+            "child.stdout.readline()\n"
+            "print(child.pid, flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        with tempfile.TemporaryDirectory() as phone:
+            parent = subprocess.Popen(
+                [sys.executable, "-c", script, PYTHON, str(FAKE), "--serve", "--port", "0", "--token", "t"],
+                stdout=subprocess.PIPE, env={**os.environ, "FAKE_ROOT": phone},
+            )  # fmt: skip
+            helper = int(parent.stdout.readline())
+            os.kill(helper, 0)
+            parent.kill()
+            parent.wait()
+            parent.stdout.close()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(helper, 0)
+                except ProcessLookupError:
+                    return
+                time.sleep(0.1)
+            os.kill(helper, 9)
+            self.fail("the helper outlived its parent")
 
 
 class Reconnect(PhoneCase):
