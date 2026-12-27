@@ -6,19 +6,46 @@ All modules (Tauri v2 Rust backend, React + TypeScript frontend, iPhone AFC help
 
 ## 1. Non-Negotiable Core Guarantees
 1. **100% Read-Only USB Layer:** Zero write, delete, rename, move, or mutate operations exist anywhere in `src-tauri/src/devices/` or `scripts/iphone_afc_helper.py` or `helpers/iccore/`. All file opens on USB devices use read-only flags (`"r"` / `OpenOptions::new().read(true)`).
-2. **Zero Permanent Bulk Copying:** Browsing, thumbnails, and video playback NEVER copy full media files to permanent storage. Only explicitly user-approved files are copied into `<workspace>/selected_media/` (with SHA-256 checksum verification).
+2. **Zero Permanent Bulk Copying:** Browsing, thumbnails, and video playback NEVER copy full media files to permanent storage. Only explicitly user-approved files are copied into `<workspace>/.mosaic/selected_media/` (with SHA-256 checksum verification).
 3. **Complete Storage & Cleanup Transparency:**
    - Every byte Mosaic stores on the MacBook Pro falls into 3 explicit buckets tracked live in `StorageInventory`:
      1. `thumbnail_cache`: Bounded LRU thumbnail cache (default `150 MB` cap, configurable `50–500 MB`, stored in app cache dir).
-     2. `temp_cache`: `<workspace>/temp_cache/` (agent extracted frames, audio WAVs, Android MTP single-clip buffers). Auto-cleared after render completes (when enabled) and on app quit (when enabled).
-     3. `permanent_data`: `<workspace>/selected_media/` (copied approved originals) and `<workspace>/output/` (final rendered videos), plus workspace JSON metadata.
+     2. `temp_cache`: `<workspace>/.mosaic/temp_cache/` (agent extracted frames, audio WAVs, Android MTP single-clip buffers). Auto-cleared after render completes (when enabled) and on app quit (when enabled).
+     3. `permanent_data`: `<workspace>/.mosaic/selected_media/` (copied approved originals) and `<workspace>/.mosaic/output/` (final rendered videos), plus workspace JSON metadata.
    - The dedicated **`Storage`** sidebar tab shows all 3 buckets live and supports deleting individual files or clearing each bucket independently (or purging all local project data with confirmation) — NEVER touching any USB device.
-   - Any clear/delete immediately syncs all views (`Library`, `AI Picks`, `Selected`, `Outputs`, `Storage`, `StatusBar`, `Settings`) and updates `status.json`.
+   - Any clear/delete immediately syncs all views (`Library`, `AI Picks`, `Selected`, `Outputs`, `Storage`, `StatusBar`, `Settings`) and updates `.mosaic/status.json`.
 4. **Anti-Memory-Leak Rules:**
    - Virtualized gallery & list via `@tanstack/react-virtual`.
    - Single active `<video>` decoder rule: gallery tiles are strictly static `<img>` thumbnails (`loading="lazy" decoding="async"`). Only one `<video>` element ever mounts at a time. On close/unmount/switch, explicitly run `video.pause(); video.removeAttribute('src'); video.load();`.
    - Zero base64 over Tauri IPC: all thumbnails & video streams flow over the authenticated loopback HTTP server (`http://127.0.0.1:<port>`) with `Accept-Ranges: bytes` and `206 Partial Content`.
    - Bounded LRU thumbnail cache with automatic eviction.
+
+---
+
+### Workspace Layout
+All workspace runtime data lives in one `.mosaic/` directory. Only the agent guides stay at the root, where agents auto-discover them.
+
+```text
+<workspace>/
+├── AGENTS.md
+├── CLAUDE.md -> AGENTS.md
+├── .agents/skills/media-curator/SKILL.md
+├── .claude/skills/media-curator/SKILL.md
+└── .mosaic/
+    ├── temp_cache/       # Extracted frames, audio, MTP buffer, render scratch (auto-cleared)
+    ├── selected_media/   # Verified copies of approved originals
+    ├── output/           # Finished videos
+    ├── selection.json    # SelectionFile
+    ├── status.json       # StatusFile
+    ├── manifest.json     # Workspace name and creation date
+    ├── bridge.json       # BridgeInfo + workspacePath, mode 0600, removed on quit. Secret: never print the token
+    └── state.lock        # flock shared by the app and media-bridge
+```
+
+- Rust resolves these paths only through the helpers in `workspace.rs` (`data_dir`, `temp_cache_dir`, `output_dir`, `selection_path`, ...).
+- `.mosaic/` and its three folders must be real directories. The app and `media-bridge` refuse symlinks there, which could lead onto a device.
+- The `notify` watcher covers `.mosaic/` only, so other activity in the workspace folder (such as a code repository) causes no work.
+- Paths stored in JSON (`pulledLocalPath`) are relative to `<workspace>`. `relativePath` in `StorageEntry` is relative to its bucket folder.
 
 ---
 
@@ -87,7 +114,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 }
 ```
 
-### Workspace `selection.json` (`SelectionFile`)
+### Workspace `.mosaic/selection.json` (`SelectionFile`)
 ```json
 {
   "version": 1,
@@ -112,14 +139,14 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
       "highlights": [
         { "startSec": 13.0, "endSec": 25.0, "label": "Wave crash" }
       ],
-      "pulledLocalPath": "selected_media/IMG_4821.MOV",
+      "pulledLocalPath": ".mosaic/selected_media/IMG_4821.MOV",
       "sha256": "..."
     }
   ]
 }
 ```
 
-### Workspace `status.json` (`StatusFile`)
+### Workspace `.mosaic/status.json` (`StatusFile`)
 ```json
 {
   "state": "idle" | "analyzing" | "pulling" | "rendering" | "cleaning" | "completed" | "error",
@@ -163,7 +190,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
     "itemCount": 1240
   },
   "tempCache": {
-    "path": ".../temp_cache",
+    "path": ".../.mosaic/temp_cache",
     "bytes": 1524713390,
     "itemCount": 86,
     "entries": [
@@ -171,7 +198,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
     ]
   },
   "selectedMedia": {
-    "path": ".../selected_media",
+    "path": ".../.mosaic/selected_media",
     "bytes": 1975684956,
     "itemCount": 12,
     "entries": [
@@ -179,7 +206,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
     ]
   },
   "outputs": {
-    "path": ".../output",
+    "path": ".../.mosaic/output",
     "bytes": 1254100000,
     "itemCount": 3,
     "entries": [
@@ -195,7 +222,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 ```json
 {
   "name": "Goa_Sunset_Reel_v2_9x16.mp4",
-  "path": "/abs/path/output/Goa_Sunset_Reel_v2_9x16.mp4",
+  "path": "/abs/path/.mosaic/output/Goa_Sunset_Reel_v2_9x16.mp4",
   "sizeBytes": 50541363,
   "durationSec": 34.0,
   "width": 1080,
@@ -262,7 +289,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 2. `get_settings() -> AppSettings`
 3. `update_settings(settings: AppSettings) -> AppSettings`
 4. `list_recent_workspaces() -> Vec<WorkspaceSummary>`
-5. `open_or_create_workspace(path: String) -> WorkspaceInfo` (bootstraps `AGENTS.md`, `CLAUDE.md` symlink, `.agents/skills/media-curator/SKILL.md`, `.claude/skills/media-curator/SKILL.md`, `manifest.json`, `selection.json`, `status.json`, `temp_cache/`, `selected_media/`, `output/`, starts `notify` file watcher)
+5. `open_or_create_workspace(path: String) -> WorkspaceInfo` (bootstraps `AGENTS.md`, `CLAUDE.md` symlink, `.agents/skills/media-curator/SKILL.md`, `.claude/skills/media-curator/SKILL.md` and `.mosaic/` with `manifest.json`, `selection.json`, `status.json`, `temp_cache/`, `selected_media/`, `output/`, writes `.mosaic/bridge.json`, starts the `notify` file watcher on `.mosaic/`)
 6. `get_active_workspace() -> Option<WorkspaceInfo>`
 7. `list_devices() -> Vec<DeviceInfo>`
 8. `add_local_folder_device(path: String) -> DeviceInfo` (read-only mount of any local folder for testing/editing alongside USB)
@@ -271,11 +298,11 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 11. `get_selection() -> SelectionFile`
 12. `save_selection(selection: SelectionFile) -> SelectionFile`
 13. `get_agent_status() -> StatusFile`
-14. `pull_approved_media(media_ids: Option<Vec<String>>) -> PullResult` (selective read-only copy of approved picks into `selected_media/` with SHA-256 verification)
+14. `pull_approved_media(media_ids: Option<Vec<String>>) -> PullResult` (selective read-only copy of approved picks into `.mosaic/selected_media/` with SHA-256 verification)
 15. `list_outputs() -> Vec<OutputFile>`
 16. `get_storage_inventory() -> StorageInventory`
 17. `clear_storage_bucket(bucket: String) -> StorageInventory` (`"thumbnail_cache" | "temp_cache" | "selected_media" | "outputs" | "all_local"`)
-18. `delete_storage_entry(bucket: String, relative_path: String) -> StorageInventory` (deletes a single local file/dir inside `temp_cache`, `selected_media`, or `output` — strictly refuses path traversal and NEVER touches USB!)
+18. `delete_storage_entry(bucket: String, relative_path: String) -> StorageInventory` (deletes a single local file/dir inside `.mosaic/temp_cache`, `.mosaic/selected_media`, or `.mosaic/output` — strictly refuses path traversal and NEVER touches USB!)
 19. `run_health_check() -> HealthReport`
 20. `reveal_in_finder(path: String) -> ()`
 
@@ -294,9 +321,9 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 - `GET /api/devices/:device_id/folders` → `Vec<FolderNode>`
 - `GET /media/:device_id/*path` → True byte-range stream (`200` / `206 Partial Content`, `Accept-Ranges: bytes`, `Content-Range`, `Content-Type`) directly from USB/iPhone AFC/ADB without copying!
 - `GET /thumb/:device_id/*path` → JPEG thumbnail backed by bounded LRU cache (`cache.rs`)
-- `GET /local/file?bucket=selected_media|output|temp_cache&path=...` → Safe sandboxed `206 Partial Content` local file stream
-- `POST /api/pull-approved` → Pulls approved items from USB into `selected_media/`
-- `POST /api/clean-temp` → Wipes `temp_cache/` and updates `status.json` + emits `storage:updated`
+- `GET /local/file?bucket=selected_media|output|temp_cache&path=...` → Safe sandboxed `206 Partial Content` local file stream from `<workspace>/.mosaic/<bucket>/`
+- `POST /api/pull-approved` → Pulls approved items from USB into `.mosaic/selected_media/`
+- `POST /api/clean-temp` → Wipes `.mosaic/temp_cache/` and updates `.mosaic/status.json` + emits `storage:updated`
 
 ## 6. iPhone AFC Read-Only Bridge (`scripts/iphone_afc_helper.py`)
 Runs under `~/.local/share/uv/tools/pymobiledevice3/bin/python` (resolved dynamically via `which pymobiledevice3` shebang, with fallback).

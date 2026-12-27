@@ -42,9 +42,9 @@ media-bridge set-status --workspace . --state analyzing --processed <n> --total 
   claim to the user. Contact sheets make this quick:
 
   ```bash
-  mkdir -p temp_cache/sheets
-  ffmpeg -v error -pattern_type glob -i 'temp_cache/frames/IMG_4821/*.jpg' \
-    -vf "scale=320:-2,tile=4x4" temp_cache/sheets/IMG_4821_%02d.jpg
+  mkdir -p .mosaic/temp_cache/sheets
+  ffmpeg -v error -pattern_type glob -i '.mosaic/temp_cache/frames/IMG_4821/*.jpg' \
+    -vf "scale=320:-2,tile=4x4" .mosaic/temp_cache/sheets/IMG_4821_%02d.jpg
   ```
 
   Take the folder from `framesDir` in the command's output; clips that share a name get separate folders. Each
@@ -56,10 +56,10 @@ media-bridge set-status --workspace . --state analyzing --processed <n> --total 
   parts with `ffmpeg -i <wav> -af silencedetect=n=-35dB:d=0.6,ebur128 -f null -`. A laugh, a reaction or a
   clean sentence is often the reason to keep a clip. `"hasAudio": false` just means the clip is silent.
 - Photos work with `extract-frames` too. It converts HEIC and DNG to a JPEG you can open.
-- Write down candidate moments as you go, with start and end times. `temp_cache/` can be emptied between clips
+- Write down candidate moments as you go, with start and end times. `.mosaic/temp_cache/` can be emptied between clips
   if space runs low (`media-bridge storage --workspace .`); coverage is kept.
 
-**Check coverage before Pass 2.** Open `status.json`: `coveragePercent` must be 100 and `skippedSegments` 0. Fix
+**Check coverage before Pass 2.** Open `.mosaic/status.json`: `coveragePercent` must be 100 and `skippedSegments` 0. Fix
 any gap. If a file cannot be read, tell the user which one and why instead of leaving it out silently.
 
 ## 3. Pass 2: inspect promising moments closely
@@ -79,7 +79,7 @@ Start about two seconds before each moment and end two seconds after. Then check
 
 ## 4. Propose picks
 
-Write the picks to `temp_cache/picks.json`, copying `id` (as `mediaId`), `deviceId`, `relativePath`, `sizeBytes`
+Write the picks to `.mosaic/temp_cache/picks.json`, copying `id` (as `mediaId`), `deviceId`, `relativePath`, `sizeBytes`
 and `durationSec` from `list` and `metadata`:
 
 ```json
@@ -101,7 +101,7 @@ and `durationSec` from `list` and `metadata`:
 ```
 
 ```bash
-media-bridge write-selection --workspace . --file temp_cache/picks.json
+media-bridge write-selection --workspace . --file .mosaic/temp_cache/picks.json
 media-bridge set-status --workspace . --state idle --phase "Waiting for your review" --message "12 picks ready to review in Mosaic"
 ```
 
@@ -115,7 +115,7 @@ copy or render anything yet, and do not poll in a loop.
 
 ## 5. Copy approved originals
 
-When the user says they are ready, re-read `selection.json`. They may have changed the order, added clips or left
+When the user says they are ready, re-read `.mosaic/selection.json`. They may have changed the order, added clips or left
 a `userNote`; follow those notes.
 
 ```bash
@@ -130,20 +130,20 @@ Use the paths it returns, since clips with the same name are numbered (`IMG_0001
 
 ```bash
 media-bridge set-status --workspace . --state rendering --phase "Rendering Reel" --message "9:16, about 30 seconds"
-mkdir -p temp_cache/render output
+mkdir -p .mosaic/temp_cache/render .mosaic/output
 ```
 
-Build scratch files in `temp_cache/render/` and move only the finished video into `output/`, so Mosaic never shows
+Build scratch files in `.mosaic/temp_cache/render/` and move only the finished video into `.mosaic/output/`, so Mosaic never shows
 a half-written file. Normalize each segment first, then join them:
 
 ```bash
-ffmpeg -v error -ss 13 -to 25 -i selected_media/IMG_4821.MOV -map 0:v:0 -map 0:a:0 \
+ffmpeg -v error -ss 13 -to 25 -i .mosaic/selected_media/IMG_4821.MOV -map 0:v:0 -map 0:a:0 \
   -vf "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p" \
-  -c:v libx264 -crf 18 -preset medium -c:a aac -ar 48000 -ac 2 temp_cache/render/01.mp4
+  -c:v libx264 -crf 18 -preset medium -c:a aac -ar 48000 -ac 2 .mosaic/temp_cache/render/01.mp4
 
-# temp_cache/render/list.txt has one line per segment: file '01.mp4'
-ffmpeg -v error -f concat -safe 0 -i temp_cache/render/list.txt -c copy -movflags +faststart temp_cache/render/final.mp4
-mv -n temp_cache/render/final.mp4 output/Goa_Sunset_Reel_v1_9x16.mp4
+# .mosaic/temp_cache/render/list.txt has one line per segment: file '01.mp4'
+ffmpeg -v error -f concat -safe 0 -i .mosaic/temp_cache/render/list.txt -c copy -movflags +faststart .mosaic/temp_cache/render/final.mp4
+mv -n .mosaic/temp_cache/render/final.mp4 .mosaic/output/Goa_Sunset_Reel_v1_9x16.mp4
 ```
 
 - Reels and Shorts are 1080x1920; full videos are 1920x1080 or 3840x2160. Shift the crop if the subject is off center.
@@ -163,12 +163,12 @@ Always do this, even if rendering failed or the user cancelled (use `--state err
 
 ```bash
 media-bridge clean-temp --workspace .
-media-bridge set-status --workspace . --state completed --phase "Done" --message "1 video in output/"
+media-bridge set-status --workspace . --state completed --phase "Done" --message "1 video in .mosaic/output/"
 ```
 
 Tell the user:
 
-- which videos are in `output/`, with length and format
+- which videos are in `.mosaic/output/`, with length and format
 - anything that could not be scanned, copied or rendered
 - that temporary files were cleared, and that they can inspect or clear the cache, temporary files, copied
   originals and outputs at any time in Mosaic's **Storage** tab

@@ -9,17 +9,22 @@ src-tauri/target/
 src-tauri/gen/schemas/
 *.tsbuildinfo
 
-# Local working directory & Mosaic workspace data (never commit user media/cache/state)
+# Mosaic workspace data: media, cache, state and session token (never commit)
+.mosaic/
+
+# Local workspaces kept inside this repository
 workspace/
 .mosaic-workspace/
 mosaic-workspace/
+*.mosaic-cache/
+
+# Data folders and state files outside .mosaic/ (layout before .mosaic/)
 temp_cache/
 selected_media/
 output/
 manifest.json
 selection.json
 status.json
-*.mosaic-cache/
 
 # Environment & secrets
 .env

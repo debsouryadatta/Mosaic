@@ -14,7 +14,7 @@ The step-by-step method is in the **media-curator** skill. Read it before you st
    `pymobiledevice3 afc`, or write under `/Volumes`.
 2. **Do not bulk-copy.** Analyze over USB with `extract-frames` and `extract-audio`. Originals reach this Mac
    only through `media-bridge pull-approved`.
-3. **The user approves, not you.** You may only propose picks. Never edit `selection.json` by hand and never
+3. **The user approves, not you.** You may only propose picks. Never edit `.mosaic/selection.json` by hand and never
    set `approved`, `added_by_user` or `removed_by_user`; those belong to the user, in Mosaic.
 4. **Look at everything you claim to have looked at.** Every clip in scope gets a full-length first pass.
    Do not judge a clip by its filename, thumbnail or first few seconds.
@@ -24,15 +24,19 @@ The step-by-step method is in the **media-curator** skill. Read it before you st
 
 ## Where things go
 
+Everything Mosaic stores is in one folder, `.mosaic/`, at the top of this workspace. It is hidden in Finder and
+in a plain `ls`, so look for it by name.
+
 | Path | Purpose | Who writes it |
 | --- | --- | --- |
-| `temp_cache/` | Frames, audio and render scratch. Disposable. | you, `media-bridge` |
-| `selected_media/` | Verified copies of approved originals. Never modify them. | `media-bridge pull-approved` |
-| `output/` | Finished videos only. | you |
-| `selection.json` | Picks and the user's decisions. | `media-bridge write-selection`, Mosaic |
-| `status.json` | Live progress and coverage. | `media-bridge`, Mosaic |
+| `.mosaic/temp_cache/` | Frames, audio and render scratch. Disposable. | you, `media-bridge` |
+| `.mosaic/selected_media/` | Verified copies of approved originals. Never modify them. | `media-bridge pull-approved` |
+| `.mosaic/output/` | Finished videos only. | you |
+| `.mosaic/selection.json` | Picks and the user's decisions. | `media-bridge write-selection`, Mosaic |
+| `.mosaic/status.json` | Live progress and coverage. | `media-bridge`, Mosaic |
 
-Write nowhere else unless the user asks. `.mosaic-bridge.json` holds a session token: do not print or share it.
+Write nowhere else unless the user asks, and leave the other files in `.mosaic/` alone. `.mosaic/bridge.json` holds
+a session token: do not print or share it.
 
 ## Finding `media-bridge`
 
@@ -43,7 +47,7 @@ Use the first of these that exists, and call it by that path from then on:
 3. `/Applications/Mosaic.app/Contents/Resources/scripts/media-bridge`
 
 If none exists, ask the user where Mosaic is installed. Run commands from this folder, or pass
-`--workspace <this folder>`. It works whether or not the Mosaic app is open.
+`--workspace <this folder>` (this folder itself, not `.mosaic/`). It works whether or not the Mosaic app is open.
 
 Every command prints JSON. A failure prints `{"ok": false, "error", "message"}` and exits non-zero; read the
 message and act on it instead of retrying blindly.
@@ -58,7 +62,7 @@ media-bridge metadata       --device <id> --path <relativePath>
 media-bridge extract-frames --workspace . --device <id> --path <relativePath> [--fps 0.5] [--start 0] [--end 120]
 media-bridge extract-audio  --workspace . --device <id> --path <relativePath>
 media-bridge set-status     --workspace . --state analyzing --phase "..." --processed 10 --total 42 --current IMG_4821.MOV
-media-bridge write-selection --workspace . --file picks.json     # or pipe JSON to stdin
+media-bridge write-selection --workspace . --file .mosaic/temp_cache/picks.json   # or pipe JSON to stdin
 media-bridge pull-approved  --workspace .
 media-bridge storage        --workspace .
 media-bridge clean-temp     --workspace .
@@ -68,5 +72,5 @@ If a device reports `"status": "locked"`, ask the user to unlock it and tap **Tr
 
 ## When you finish
 
-Tell the user which files are in `output/`, that temporary files were cleared, and that they can inspect or
+Tell the user which files are in `.mosaic/output/`, that temporary files were cleared, and that they can inspect or
 clear the cache, temporary files, copied originals and outputs at any time in Mosaic's **Storage** tab.

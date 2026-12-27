@@ -19,7 +19,7 @@ Mosaic. Only approved originals are copied to the Mac, and the agent edits from 
   [`scripts/iphone_afc_helper.py`](scripts/iphone_afc_helper.py) can list, stat and read. It has no write,
   rename or delete path, and tests fail if one appears.
 - Clips stream from the device through a token-protected server on `127.0.0.1`, using HTTP range requests.
-- An approved copy goes into `selected_media/` and is checked with SHA-256.
+- An approved copy goes into `.mosaic/selected_media/` and is checked with SHA-256.
 - Storage cleanup only accepts paths inside Mosaic's own folders on this Mac.
 
 ## Supported devices
@@ -28,7 +28,7 @@ Mosaic. Only approved originals are copied to the Mac, and the agent edits from 
 | --- | --- | --- |
 | iPhone, iPad | AFC through `pymobiledevice3` | Unlock it and tap Trust This Computer. |
 | Android, USB debugging on | ADB | Streams any part of a clip. |
-| Android, USB debugging off | MTP through `libmtp` | Cannot seek, so Mosaic buffers the one clip you play in `temp_cache/`. No video thumbnails. |
+| Android, USB debugging off | MTP through `libmtp` | Cannot seek, so Mosaic buffers the one clip you play in `.mosaic/temp_cache/`. No video thumbnails. |
 | USB drives, SD cards | macOS volume | Opened read-only. |
 | A folder on this Mac | Local folder | Useful for trying Mosaic without a phone. |
 
@@ -46,9 +46,10 @@ hidden until you ask for them. The wireframes are in [`design/wireframes/`](desi
 | Outputs | Finished videos. |
 | Storage | Every byte Mosaic keeps on this Mac. |
 
-Storage shows the thumbnail cache (150 MB cap by default), `temp_cache/`, `selected_media/` and `output/`. You
-can delete one file, clear one group or clear everything. By default Mosaic also empties `temp_cache/` after a
-render completes and when you quit. You can turn both off in Settings.
+Storage shows the thumbnail cache (150 MB cap by default) and the `temp_cache/`, `selected_media/` and `output/`
+folders in the project's `.mosaic/` folder. You can delete one file, clear one group or clear everything. By
+default Mosaic also empties `.mosaic/temp_cache/` after a render completes and when you quit. You can turn both
+off in Settings.
 
 ## Set up
 
@@ -91,24 +92,35 @@ the `ffmpeg` and `pymobiledevice3` installed on the Mac.
 ## Working with an agent
 
 Opening a project folder in Mosaic creates what an agent needs to work there. Codex CLI, Claude Code,
-Antigravity, OpenCode and anything else that reads `AGENTS.md` can use it.
+Antigravity, OpenCode and anything else that reads `AGENTS.md` can use it. The agent guides stay at the root,
+where those tools look for them. Everything else is in `.mosaic/`, so any folder can be a project, including a
+code repository. Add `.mosaic/` to that repository's `.gitignore`.
 
 ```text
 your-project/
-├── AGENTS.md           rules for the agent (CLAUDE.md links to it)
-├── .agents/skills/media-curator/SKILL.md    the method, also in .claude/skills/
-├── selection.json      picks and your decisions
-├── status.json         live progress and coverage
-├── temp_cache/         frames, audio, render scratch
-├── selected_media/     verified copies of approved originals
-└── output/             finished videos
+├── AGENTS.md               rules for the agent
+├── CLAUDE.md               link to AGENTS.md
+├── .agents/skills/media-curator/SKILL.md    the method
+├── .claude/skills/media-curator/SKILL.md    the same, for Claude Code
+└── .mosaic/
+    ├── temp_cache/         frames, audio, render scratch
+    ├── selected_media/     verified copies of approved originals
+    ├── output/             finished videos
+    ├── selection.json      picks and your decisions
+    ├── status.json         live progress and coverage
+    ├── manifest.json       project name and creation date
+    ├── bridge.json         address and token of the running app (secret)
+    └── state.lock          keeps the app and media-bridge from writing at once
 ```
+
+Finder hides `.mosaic/`. Use Reveal in Finder in Mosaic, or press Command-Shift-Period in Finder.
 
 1. Open a project in Mosaic and connect a device.
 2. Click Copy Prompt and paste the prompt into your agent.
 3. The agent scans the clips and writes its picks. Mosaic updates as it works.
 4. Review AI Picks, then tell the agent you are done.
-5. The agent copies the approved clips, renders into `output/` and clears `temp_cache/`.
+5. The agent copies the approved clips, renders into `.mosaic/output/` and clears
+   `.mosaic/temp_cache/`.
 
 Existing files are never overwritten, so you can edit a project's `AGENTS.md`. The originals are
 [`templates/AGENTS.md`](templates/AGENTS.md) and [`templates/SKILL.md`](templates/SKILL.md).
