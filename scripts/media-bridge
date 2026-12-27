@@ -2343,7 +2343,7 @@ RPM_FUSION_FFMPEG = (
     "$ sudo dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm "
     "&& sudo dnf install -y --allowerasing ffmpeg"
 )
-IPHONE_TOOL = "uv tool install pymobiledevice3==11.84.0 --with starlette --with uvicorn"
+IPHONE_TOOL = "uv tool install pymobiledevice3==11.84.0 --with starlette --with uvicorn --with pillow-heif"
 # Package names per package manager. "$" starts a complete command; "*" is for every other manager.
 PACKAGES = {
     "ffmpeg": {

@@ -160,7 +160,10 @@ async fn pymobiledevice3() -> HealthCheckItem {
         id: "pymobiledevice3",
         name: "iPhone bridge (pymobiledevice3)",
         required: true,
-        install: Some("uv tool install pymobiledevice3==11.84.0 --with starlette --with uvicorn".into()),
+        install: Some(
+            "uv tool install pymobiledevice3==11.84.0 --with starlette --with uvicorn --with pillow-heif"
+                .into(),
+        ),
     };
     let Some(python) = daemon::find_python() else {
         return check.result(false, "Not installed".into(), "Needed to browse iPhones over USB", None);

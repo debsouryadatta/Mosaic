@@ -354,7 +354,7 @@ def _ensure_runtime() -> None:
             sys.exit(subprocess.run(command).returncode)
         os.execv(command[0], command)
     sys.exit(
-        "pymobiledevice3 is not installed. Run: uv tool install pymobiledevice3==11.84.0 --with starlette --with uvicorn"
+        "pymobiledevice3 is not installed. Run: uv tool install pymobiledevice3==11.84.0 --with starlette --with uvicorn --with pillow-heif"
     )
 
 
