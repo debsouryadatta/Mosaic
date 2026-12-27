@@ -1002,6 +1002,8 @@ mod tests {
             assert!(response.bytes().await.unwrap().starts_with(&[0xff, 0xd8]));
         }
         assert_eq!(app.core.devices.cache.stats().1, 2);
-        assert_eq!(std::fs::read_dir(app.dir.path().join("cache/scratch")).unwrap().count(), 0);
+        // Only some photo tools need the scratch folder, so it may never have been created.
+        let scratch = std::fs::read_dir(app.dir.path().join("cache/scratch"));
+        assert_eq!(scratch.map_or(0, Iterator::count), 0);
     }
 }
