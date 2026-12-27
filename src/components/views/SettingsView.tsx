@@ -2,7 +2,7 @@ import { Cable, HardDrive, Lock, SunMoon, Zap, type LucideIcon } from 'lucide-re
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { formatBytes } from '../../lib/format';
 import { resolveTheme, useMosaicStore } from '../../store/useMosaicStore';
-import { THEMES, chooseTheme } from '../common/actions';
+import { TEMP_FOLDER, THEMES, chooseTheme } from '../common/actions';
 import { CopyButton, Switch } from '../common/ui';
 
 interface RowProps {
@@ -131,7 +131,7 @@ function Cache() {
     updateSettings: s.updateSettings,
     setActiveView: s.setActiveView,
   }));
-  const folder = <code className="mono">temp_cache/</code>;
+  const folder = <code className="mono">{TEMP_FOLDER}</code>;
   return (
     <>
       <div className="group">
@@ -186,7 +186,12 @@ function Performance() {
 
 /* ---------- Agent bridge ---------- */
 
-const SCAFFOLD = ['AGENTS.md', 'CLAUDE.md', '.agents/skills/media-curator/SKILL.md'] as const;
+const SCAFFOLD = [
+  'AGENTS.md',
+  'CLAUDE.md',
+  '.agents/skills/media-curator/SKILL.md',
+  '.mosaic/',
+] as const;
 
 function AgentBridge() {
   const { baseUrl, workspace, filesReady, checking, runHealth, revealInFinder } = useMosaicStore(

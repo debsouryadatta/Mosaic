@@ -37,6 +37,12 @@ export function chooseTheme(theme: ThemePreset): void {
   void updateSettings({ theme, matchSystemAppearance });
 }
 
+/* ---------- Project folders, relative to the workspace ---------- */
+
+export const TEMP_FOLDER = '.mosaic/temp_cache/';
+export const PULLED_FOLDER = '.mosaic/selected_media/';
+export const OUTPUT_FOLDER = '.mosaic/output/';
+
 /* ---------- Outputs ---------- */
 
 let requestedOutput: string | null = null;
@@ -56,18 +62,19 @@ export function openOutput(path: string): void {
 export const entryPath = (bucket: StorageBucketInfo, entry: StorageEntry) =>
   `${bucket.path}/${entry.relativePath}`;
 
-/** Path of an output inside `output/`, as `deleteStorageEntry` expects it. */
+/** Path of an output inside `.mosaic/output/`, as `deleteStorageEntry` expects it. */
 export function outputRelativePath(output: OutputFile, storage: StorageInventory | null): string {
   const root = storage && `${storage.outputs.path}/`;
   if (root && output.path.startsWith(root)) return output.path.slice(root.length);
-  const marker = output.path.lastIndexOf('/output/');
-  return marker >= 0 ? output.path.slice(marker + '/output/'.length) : output.name;
+  const folder = `/${OUTPUT_FOLDER}`;
+  const at = output.path.lastIndexOf(folder);
+  return at >= 0 ? output.path.slice(at + folder.length) : output.name;
 }
 
 /* ---------- Copy Prompt ---------- */
 
 export interface Revision {
-  /** Path relative to the workspace, e.g. `output/Reel_v2.mp4`. */
+  /** Path relative to the workspace, e.g. `.mosaic/output/Reel_v2.mp4`. */
   file: string;
   atSec: number;
 }
@@ -131,10 +138,8 @@ interface LocalCopySources {
   bridge: BridgeInfo | null;
 }
 
-const PULLED_FOLDER = 'selected_media/';
-
-/** Path inside `selected_media/`, from either a relative or an absolute pulled path. */
-function pulledEntryPath(pick: SelectionItem): string | null {
+/** Path inside `.mosaic/selected_media/`, from either a relative or an absolute pulled path. */
+export function pulledEntryPath(pick: SelectionItem): string | null {
   const path = pick.pulledLocalPath;
   if (!path) return null;
   const at = path.lastIndexOf(PULLED_FOLDER);
@@ -148,7 +153,7 @@ function deviceThumbUrl(pick: SelectionItem, bridge: BridgeInfo | null): string 
   return `${bridge.baseUrl}/thumb/${encodeURIComponent(pick.deviceId)}/${path}?token=${token}`;
 }
 
-/** Joins the files in `selected_media/` with the picks they came from, in storyboard order. */
+/** Joins the files in `.mosaic/selected_media/` with the picks they came from, in storyboard order. */
 export function listLocalCopies({
   storage,
   selection,
@@ -177,7 +182,7 @@ export function listLocalCopies({
         id: pick?.mediaId ?? `local:${entry.relativePath}`,
         deviceId: pick?.deviceId ?? '',
         relativePath: entry.relativePath,
-        folderPath: 'selected_media',
+        folderPath: PULLED_FOLDER.slice(0, -1),
         filename: entry.name,
         kind,
         ext,

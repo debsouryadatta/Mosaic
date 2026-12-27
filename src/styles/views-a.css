@@ -156,6 +156,16 @@
   line-height: 26px;
 }
 
+.scaffold-data {
+  grid-column: 1 / -1;
+}
+
+.scaffold-data .scaffold-list {
+  margin: 0 0 0 4px;
+  padding-left: 14px;
+  border-left: 1px solid var(--border-default);
+}
+
 .recent-heading {
   margin-bottom: 14px;
   color: var(--text-secondary);

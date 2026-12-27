@@ -95,7 +95,7 @@ export interface MosaicActions {
   /** Mounts a local folder as a read-only device. Asks for a folder when `path` is omitted. */
   addLocalFolder: (path?: string) => Promise<boolean>;
 
-  /** Applies a review decision and writes `selection.json`. */
+  /** Applies a review decision and writes `.mosaic/selection.json`. */
   updatePickStatus: (
     target: MediaItem | SelectionItem | string,
     action: PickAction,
@@ -359,7 +359,7 @@ async function addLocalFolder(path?: string): Promise<boolean> {
 }
 
 /* ---------- Selection ----------
- * The agent and the user both write selection.json. Each user edit is a small function that is
+ * The agent and the user both write .mosaic/selection.json. Each user edit is a small function that is
  * shown immediately, then replayed on a fresh copy of the file when it is saved. Agent changes
  * that land in between survive, and a failed save simply drops the edit from the screen.
  */

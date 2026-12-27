@@ -72,7 +72,7 @@ export interface FolderNode {
   children: FolderNode[];
 }
 
-/* ---------- selection.json ---------- */
+/* ---------- .mosaic/selection.json ---------- */
 
 export interface HighlightRange {
   startSec: number;
@@ -109,7 +109,7 @@ export interface SelectionFile {
   items: SelectionItem[];
 }
 
-/* ---------- status.json ---------- */
+/* ---------- .mosaic/status.json ---------- */
 
 export type AgentState =
   | 'idle'

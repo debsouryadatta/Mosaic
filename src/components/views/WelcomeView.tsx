@@ -10,13 +10,17 @@ const SCAFFOLD: readonly { label: string; path?: string }[] = [
   { label: '.agents/skills/…/SKILL.md', path: '.agents/skills/media-curator/SKILL.md' },
   { label: 'CLAUDE.md' },
   { label: '.claude/skills/…/SKILL.md', path: '.claude/skills/media-curator/SKILL.md' },
-  { label: 'manifest.json' },
-  { label: 'temp_cache/' },
-  { label: 'selection.json' },
-  { label: 'selected_media/' },
-  { label: 'status.json' },
-  { label: 'output/' },
 ];
+
+/** Everything else Mosaic creates, all inside `.mosaic/`. */
+const DATA_FILES = [
+  'temp_cache/',
+  'selection.json',
+  'selected_media/',
+  'status.json',
+  'output/',
+  'manifest.json',
+] as const;
 
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
 
@@ -70,7 +74,7 @@ export function WelcomeView() {
           aria-expanded={showFiles}
           onClick={() => setShowFiles(!showFiles)}
         >
-          Auto-creates AGENTS.md, SKILL.md & workspace folders
+          Auto-creates AGENTS.md, SKILL.md & one .mosaic/ folder
           <ChevronRight size={12} />
         </button>
         {showFiles && (
@@ -80,6 +84,16 @@ export function WelcomeView() {
                 {label}
               </li>
             ))}
+            <li className="scaffold-data">
+              .mosaic/
+              <ul className="scaffold-list">
+                {DATA_FILES.map((name) => (
+                  <li key={name} title={`.mosaic/${name}`}>
+                    {name}
+                  </li>
+                ))}
+              </ul>
+            </li>
           </ul>
         )}
       </section>

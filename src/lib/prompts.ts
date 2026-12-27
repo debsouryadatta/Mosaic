@@ -40,10 +40,10 @@ function sourcesLine(deviceNames: readonly string[]): string {
 
 function renderLine(approvedCount: number): string {
   if (approvedCount <= 0) {
-    return 'No picks are approved in selection.json yet. Stop and ask me to approve some before you render.';
+    return 'No picks are approved in .mosaic/selection.json yet. Stop and ask me to approve some before you render.';
   }
   const picks = approvedCount === 1 ? 'the 1 pick' : `the ${approvedCount} picks`;
-  return `Render ${picks} I approved in selection.json. Follow my notes and the storyboard order.`;
+  return `Render ${picks} I approved in .mosaic/selection.json. Follow my notes and the storyboard order.`;
 }
 
 /** Builds the plain-text prompt that the Copy Prompt sheet shows and copies. */
@@ -56,8 +56,8 @@ export function buildAgentPrompt(preset: PromptPresetId, context: PromptContext)
       ? [
           open,
           renderLine(context.approvedCount),
-          `${sourcesLine(context.deviceNames)} Devices are read-only. Copy only the ranges you need into temp_cache.`,
-          'Save a new version to output, then clear the temp cache.',
+          `${sourcesLine(context.deviceNames)} Devices are read-only. Copy only the ranges you need into .mosaic/temp_cache.`,
+          'Save a new version to .mosaic/output, then clear .mosaic/temp_cache.',
         ]
       : [
           open,
@@ -65,10 +65,10 @@ export function buildAgentPrompt(preset: PromptPresetId, context: PromptContext)
           `${sourcesLine(context.deviceNames)} Devices are read-only. Check every video end to end through media-bridge.`,
           ...(context.approvedCount > 0
             ? [
-                `I have already approved ${context.approvedCount} ${context.approvedCount === 1 ? 'pick' : 'picks'} in selection.json. Keep my choices and notes.`,
+                `I have already approved ${context.approvedCount} ${context.approvedCount === 1 ? 'pick' : 'picks'} in .mosaic/selection.json. Keep my choices and notes.`,
               ]
             : []),
-          'Save picks to selection.json, then stop for my review.',
+          'Save picks to .mosaic/selection.json, then stop for my review.',
         ];
 
   if (scope) paragraphs.push(`Only use this footage: ${scope}.`);

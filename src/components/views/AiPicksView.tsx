@@ -26,6 +26,7 @@ import type {
   SelectionItem,
   SelectionStatus,
 } from '../../types/mosaic';
+import { pulledEntryPath } from '../common/actions';
 
 /* ---------- Review decisions, shared with the library ---------- */
 
@@ -83,7 +84,7 @@ function resolvePickMedia(
   const url = (path: string, query = '') =>
     bridge ? `${bridge.baseUrl}${path}?${query}token=${encodeURIComponent(bridge.token)}` : '';
   const devicePath = `${encodeURIComponent(item.deviceId)}/${encodePath(item.relativePath)}`;
-  const copied = item.pulledLocalPath?.replace(/^selected_media\//, '');
+  const copied = pulledEntryPath(item);
   const useCopy = !isConnected && !!copied;
 
   return {
@@ -591,7 +592,7 @@ function EmptyPicks() {
       <h1 className="empty-title">No AI picks yet</h1>
       <p className="empty-text">
         Copy a prompt into T3 Code to have your AI agent inspect your connected media and write
-        selection.json.
+        .mosaic/selection.json.
       </p>
       <button
         type="button"

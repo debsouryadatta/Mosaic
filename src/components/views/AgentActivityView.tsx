@@ -101,7 +101,7 @@ function ProgressCard({ status }: { status: StatusFile | null }) {
         <h2 className="truncate">{TITLES[status.state] ?? status.state}</h2>
         <span className="agent-live">
           <span className={`status-dot ${isActive ? 'is-live' : 'is-hollow'}`} />
-          {isActive ? 'status.json · live' : `Updated ${formatRelativeTime(status.updatedAt)}`}
+          {isActive ? '.mosaic/status.json · live' : `Updated ${formatRelativeTime(status.updatedAt)}`}
         </span>
       </div>
       {(status.phase || status.message) && (

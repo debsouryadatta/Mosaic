@@ -776,7 +776,7 @@ function ActionCapsule({
 
 function playbackNote(device: DeviceInfo, pick: SelectionItem | undefined): string {
   if (pick?.pulledLocalPath) return `Copied to project · ${formatBytes(pick.sizeBytes)}`;
-  if (device.status === 'mtp_fallback') return 'Buffers in temp_cache while playing';
+  if (device.status === 'mtp_fallback') return 'Buffers in .mosaic/temp_cache while playing';
   return 'Streaming Direct · 0 B Copied';
 }
 
@@ -1096,8 +1096,8 @@ function DeviceLibrary({ device }: { device: DeviceInfo }) {
       <LibraryToolbar prefs={prefs} count={items.length} device={device} onChange={changePrefs} />
       {device.status === 'mtp_fallback' && (
         <p className="notice-line truncate">
-          Browsing over MTP. Playing a clip buffers just that file in temp_cache/ and clears it on
-          close.
+          Browsing over MTP. Playing a clip buffers just that file in .mosaic/temp_cache/ and
+          clears it on close.
         </p>
       )}
       <div

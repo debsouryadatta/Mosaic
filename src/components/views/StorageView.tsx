@@ -23,7 +23,14 @@ import type {
   StorageEntryBucket,
   StorageInventory,
 } from '../../types/mosaic';
-import { entryPath, listLocalCopies, openOutput } from '../common/actions';
+import {
+  OUTPUT_FOLDER,
+  PULLED_FOLDER,
+  TEMP_FOLDER,
+  entryPath,
+  listLocalCopies,
+  openOutput,
+} from '../common/actions';
 import { ConfirmBar, ConfirmButton, formatCount } from '../common/ui';
 
 /** Buckets that hold work the user cannot get back from a cache. */
@@ -256,7 +263,7 @@ function TempCard({ storage, cleanup }: { storage: StorageInventory; cleanup: Cl
   return (
     <Card
       title="Temporary Analysis Data"
-      folder="temp_cache/"
+      folder={TEMP_FOLDER}
       detail={
         <>
           {formatBytes(tempCache.bytes)} · {formatCount(tempCache.itemCount, 'item')} ·{' '}
@@ -461,7 +468,7 @@ export function StorageView() {
     setRefreshing(false);
   };
 
-  // Project files such as selection.json are never deleted, so they do not count here.
+  // Project files such as .mosaic/selection.json are never deleted, so they do not count here.
   const clearable = storage ? storage.totalLocalBytes - storage.stateFilesBytes : 0;
   const cleaned = formatRelativeTime(storage?.lastCleanedAt);
 
@@ -536,7 +543,7 @@ export function StorageView() {
               <h2 className="section-title">Permanent Project Data</h2>
               <PermanentCard
                 title="Copied Originals"
-                folder="selected_media/"
+                folder={PULLED_FOLDER}
                 bucketId="selected_media"
                 bucket={storage.selectedMedia}
                 noun="file"
@@ -553,7 +560,7 @@ export function StorageView() {
               />
               <PermanentCard
                 title="Rendered Outputs"
-                folder="output/"
+                folder={OUTPUT_FOLDER}
                 bucketId="outputs"
                 bucket={storage.outputs}
                 noun="file"

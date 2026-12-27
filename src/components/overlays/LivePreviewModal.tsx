@@ -8,7 +8,7 @@ import {
   useMosaicStore,
 } from '../../store/useMosaicStore';
 import type { DeviceInfo, MediaItem, SelectionItem } from '../../types/mosaic';
-import { listLocalCopies } from '../common/actions';
+import { TEMP_FOLDER, listLocalCopies } from '../common/actions';
 import { Stage, Transport, handlePlayerKey, isTyping, useVideoPlayer } from '../common/player';
 import { Disclosure, useModalFocus } from '../common/ui';
 import { STATUS_LABELS, approveAction, removeAction } from '../views/AiPicksView';
@@ -17,7 +17,7 @@ import { STATUS_LABELS, approveAction, removeAction } from '../views/AiPicksView
 function sourceLabel(media: MediaItem, device: DeviceInfo | undefined): string {
   if (isLocalCopy(media)) return 'Copy on this Mac';
   if (device?.kind === 'android_mtp' || device?.status === 'mtp_fallback') {
-    return 'MTP · buffered in temp_cache/';
+    return `MTP · buffered in ${TEMP_FOLDER}`;
   }
   if (device?.kind === 'local_folder') return 'Local folder · 0 B copied';
   return 'Direct USB · 0 B copied';
@@ -93,7 +93,7 @@ interface InspectorProps {
 function Inspector({ media, pick, onSeek }: InspectorProps) {
   const updatePickStatus = useMosaicStore((s) => s.updatePickStatus);
   const isApproved = pick !== undefined && isApprovedPick(pick);
-  // A file someone placed in selected_media/ by hand has no original to decide on.
+  // A file someone placed in .mosaic/selected_media/ by hand has no original to decide on.
   const canReview = pick !== undefined || !isLocalCopy(media);
 
   const specs: [string, string | null | undefined][] = [

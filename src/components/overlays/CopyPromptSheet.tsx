@@ -18,7 +18,7 @@ function buildRevisionPrompt(workspacePath: string, revision: Revision, change: 
     `Open ${workspacePath} and follow AGENTS.md.`,
     `Revise ${revision.file}.${at} ${change.trim() || '[describe the change]'}`,
     'Keep everything else as it is, including my notes and the storyboard order. Devices are read-only.',
-    'Save it as a new version in output and keep the current file, then clear the temp cache.',
+    'Save it as a new version in .mosaic/output and keep the current file, then clear .mosaic/temp_cache.',
   ].join('\n\n');
 }
 

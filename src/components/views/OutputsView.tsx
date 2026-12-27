@@ -4,6 +4,7 @@ import { formatBytes, formatDuration, formatRelativeTime } from '../../lib/forma
 import { getMosaicStore, useMosaicStore } from '../../store/useMosaicStore';
 import type { OutputFile } from '../../types/mosaic';
 import {
+  OUTPUT_FOLDER,
   getRequestedOutput,
   openRevision,
   outputRelativePath,
@@ -182,7 +183,7 @@ function Studio({ output }: { output: OutputFile }) {
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => openRevision({ file: `output/${relativePath}`, atSec: player.time })}
+            onClick={() => openRevision({ file: `${OUTPUT_FOLDER}${relativePath}`, atSec: player.time })}
           >
             Revise
           </button>
@@ -231,7 +232,7 @@ export function OutputsView() {
         <Film size={36} className="text-secondary" />
         <h1 className="empty-title">No rendered outputs yet</h1>
         <p className="empty-text">
-          Approve your picks and ask your AI agent in T3 Code to render into output/.
+          Approve your picks and ask your AI agent in T3 Code to render into {OUTPUT_FOLDER}.
         </p>
         <button type="button" className="btn" onClick={() => setShowCopyPrompt(true)}>
           Copy Prompt
