@@ -47,6 +47,7 @@ import type {
   SelectionItem,
   SelectionStatus,
 } from '../../types/mosaic';
+import { KIND_LABELS, Thumb, formatTag, isTimed, isVisual } from '../common/media';
 import { Popover } from '../layout/Titlebar';
 import { STATUS_LABELS, approveAction, removeAction } from './AiPicksView';
 
@@ -81,7 +82,7 @@ const STATUSES: readonly [SelectionStatus | null, string][] = [
 ];
 
 function clipLength({ kind, durationSec }: MediaItem): ClipLength | null {
-  if (kind !== 'video' || durationSec == null) return null;
+  if (!isTimed(kind) || durationSec == null) return null;
   if (durationSec < 30) return 'short';
   return durationSec <= 120 ? 'medium' : 'long';
 }
@@ -159,6 +160,37 @@ let sessionPrefs: LibraryPrefs = {
   sort: { key: 'date', direction: -1 },
   showInspector: false,
 };
+
+/** The open tab. The preview theater steps through the same kind of file. */
+export const getLibraryKind = (): LibraryPrefs['kind'] => sessionPrefs.kind;
+
+/* ---------- Sizes ---------- */
+
+interface Tally {
+  count: number;
+  bytes: number;
+}
+
+type Totals = Record<LibraryPrefs['kind'], Tally>;
+
+/** Everything in the open folder or device, before tabs and filters. */
+function tallyMedia(media: readonly MediaItem[]): Totals {
+  const empty = (): Tally => ({ count: 0, bytes: 0 });
+  const totals: Totals = {
+    all: empty(),
+    photo: empty(),
+    video: empty(),
+    audio: empty(),
+    other: empty(),
+  };
+  for (const { kind, sizeBytes } of media) {
+    for (const tally of [totals.all, totals[kind]]) {
+      tally.count += 1;
+      tally.bytes += sizeBytes;
+    }
+  }
+  return totals;
+}
 
 /* ---------- Keyboard ---------- */
 
@@ -254,7 +286,8 @@ function MediaTile({
   onSelect: GalleryProps['onSelect'];
   onPreview: GalleryProps['onPreview'];
 }) {
-  const duration = item.kind === 'video' ? formatDuration(item.durationSec) : '';
+  const isFile = !isVisual(item.kind);
+  const duration = isTimed(item.kind) ? formatDuration(item.durationSec) : '';
   const label = [item.filename, duration, pick && STATUS_LABELS[pick.status]]
     .filter(Boolean)
     .join(', ');
@@ -269,9 +302,16 @@ function MediaTile({
       onClick={() => onSelect(item.id)}
       onDoubleClick={() => onPreview(item)}
     >
-      <img src={item.thumbUrl || undefined} alt="" loading="lazy" decoding="async" />
+      <Thumb media={item} size="tile" />
       <StatusMark pick={pick} />
-      {duration && <span className="tile-duration">{duration}</span>}
+      {isFile ? (
+        <span className="tile-file" title={item.filename}>
+          <span className="truncate">{item.filename}</span>
+          <span className="tile-file-meta">{duration || formatBytes(item.sizeBytes)}</span>
+        </span>
+      ) : (
+        duration && <span className="tile-duration">{duration}</span>
+      )}
     </button>
   );
 }
@@ -427,9 +467,14 @@ function MediaListRow({
       }}
     >
       <span className="cell-name" role="gridcell">
-        <img src={item.thumbUrl || undefined} alt="" loading="lazy" decoding="async" />
-        <span className="truncate" title={item.relativePath}>
-          {item.filename}
+        <Thumb media={item} size="badge" />
+        <span className="cell-text" title={item.relativePath}>
+          <span className="truncate">{item.filename}</span>
+          {!isVisual(item.kind) && (
+            <span className="cell-kind truncate">
+              {formatTag(item)} · {KIND_LABELS[item.kind]}
+            </span>
+          )}
         </span>
       </span>
       <span role="gridcell">{formatShortDate(captureDate(item)) || '—'}</span>
@@ -676,13 +721,30 @@ const KINDS: readonly [LibraryPrefs['kind'], string][] = [
   ['all', 'All'],
   ['photo', 'Photos'],
   ['video', 'Videos'],
+  ['audio', 'Audio'],
+  ['other', 'Others'],
 ];
 
-function LibraryToolbar({ prefs, count, device, onChange }: ToolbarProps) {
+const compactCount = new Intl.NumberFormat('en-US', {
+  notation: 'compact',
+  maximumFractionDigits: 1,
+});
+
+/** Exact up to four digits, then `12.4K`, so the tabs keep their width. */
+const formatTabCount = (count: number) =>
+  count < 10_000 ? count.toLocaleString('en-US') : compactCount.format(count);
+
+function LibraryToolbar({
+  prefs,
+  count,
+  totals,
+  device,
+  onChange,
+}: ToolbarProps & { totals: Totals }) {
   const folder = useMosaicStore((s) => (s.browseMode === 'folders' ? s.activeFolderPath : null));
   return (
     <div className="view-toolbar library-toolbar">
-      <div className="segmented" role="group" aria-label="Media type">
+      <div className="segmented kind-tabs" role="group" aria-label="Media type">
         {KINDS.map(([kind, label]) => (
           <button
             key={kind}
@@ -691,13 +753,14 @@ function LibraryToolbar({ prefs, count, device, onChange }: ToolbarProps) {
             onClick={() => onChange({ kind })}
           >
             {label}
+            {totals[kind].count > 0 && <span>{formatTabCount(totals[kind].count)}</span>}
           </button>
         ))}
       </div>
-      <span className="toolbar-count tabular">{count.toLocaleString('en-US')}</span>
       {folder && (
-        <span className="breadcrumb truncate" title={folder}>
-          {device.name} › <b>{folder.split('/').pop()}</b>
+        <span className="breadcrumb truncate" title={`${device.name} › ${folder}`}>
+          <span className="breadcrumb-device">{device.name} › </span>
+          <b>{folder.split('/').pop()}</b>
         </span>
       )}
       <div className="toolbar-actions">
@@ -732,6 +795,74 @@ function LibraryToolbar({ prefs, count, device, onChange }: ToolbarProps) {
         </button>
       </div>
     </div>
+  );
+}
+
+/* ---------- Folder size ---------- */
+
+/** One gray per kind, darkest for the least dense. Others is an outline, as in Storage. */
+const SIZE_TONES: readonly [MediaKind, string, string][] = [
+  ['photo', 'Photos', 'tone-1'],
+  ['video', 'Videos', 'tone-2'],
+  ['audio', 'Audio', 'tone-3'],
+  ['other', 'Others', 'tone-hollow'],
+];
+
+const formatFiles = (count: number) =>
+  `${count.toLocaleString('en-US')} ${count === 1 ? 'file' : 'files'}`;
+
+interface SizeStripProps {
+  totals: Totals;
+  /** What the open tab and filters leave on screen. */
+  shown: readonly MediaItem[];
+  kind: LibraryPrefs['kind'];
+  onKind: (kind: MediaKind) => void;
+}
+
+function SizeStrip({ totals, shown, kind, onKind }: SizeStripProps) {
+  const shownBytes = useMemo(() => shown.reduce((sum, item) => sum + item.sizeBytes, 0), [shown]);
+  const { all } = totals;
+  const present = SIZE_TONES.filter(([id]) => totals[id].count > 0);
+  const isPartial = shown.length !== all.count;
+
+  return (
+    <section className="size-strip" aria-label="Folder size">
+      <p className="size-total">
+        <b>{formatBytes(isPartial ? shownBytes : all.bytes)}</b>
+        {isPartial ? ` shown of ${formatBytes(all.bytes)}` : ' total'} ·{' '}
+        {isPartial && `${shown.length.toLocaleString('en-US')} of `}
+        {formatFiles(all.count)}
+      </p>
+      <div className="size-legend" role="group" aria-label="Size by type">
+        {present.map(([id, label, tone]) => (
+          <button
+            key={id}
+            type="button"
+            title={`Show ${label.toLowerCase()} only`}
+            aria-pressed={kind === id}
+            onClick={() => onKind(id)}
+          >
+            <span className={`legend-swatch ${tone}`} />
+            {label} <b>{formatBytes(totals[id].bytes)}</b> (
+            {totals[id].count.toLocaleString('en-US')})
+          </button>
+        ))}
+      </div>
+      {all.bytes > 0 && (
+        <div className="size-bar" aria-hidden>
+          {present.map(
+            ([id, , tone]) =>
+              totals[id].bytes > 0 && (
+                <span
+                  key={id}
+                  className={`${tone} ${kind === 'all' || kind === id ? '' : 'is-dimmed'}`}
+                  style={{ flexGrow: (totals[id].bytes / all.bytes) * 100 }}
+                />
+              ),
+          )}
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -774,8 +905,13 @@ function ActionCapsule({
   );
 }
 
-function playbackNote(device: DeviceInfo, pick: SelectionItem | undefined): string {
+function playbackNote(
+  { kind }: MediaItem,
+  device: DeviceInfo,
+  pick: SelectionItem | undefined,
+): string {
   if (pick?.pulledLocalPath) return `Copied to project · ${formatBytes(pick.sizeBytes)}`;
+  if (kind === 'other') return 'Read-only on Device · 0 B Copied';
   if (device.status === 'mtp_fallback') return 'Buffers in .mosaic/temp_cache while playing';
   return 'Streaming Direct · 0 B Copied';
 }
@@ -792,12 +928,16 @@ function InspectorDetails({
   }));
   const isApproved = !!pick && isApprovedPick(pick);
   const specs: [string, string | null | undefined][] = [
+    ['Format', isVisual(item.kind) ? null : formatTag(item)],
+    ['MIME type', item.kind === 'other' ? item.mimeType : null],
     ['Resolution', item.width && item.height ? `${item.width} × ${item.height}` : null],
     ['Codec', item.codec?.toUpperCase()],
     ['Frame rate', item.fps ? `${Number(item.fps.toFixed(2))} fps` : null],
     ['Duration', formatDuration(item.durationSec)],
     ['Size', formatBytes(item.sizeBytes)],
-    ['Date', formatShortDate(captureDate(item))],
+    item.kind === 'other'
+      ? ['Modified', formatShortDate(item.modifiedAt ?? item.createdAt)]
+      : ['Date', formatShortDate(captureDate(item))],
     ['Folder', item.folderPath],
   ];
 
@@ -809,11 +949,11 @@ function InspectorDetails({
         aria-label="Open Live Preview"
         onClick={() => onPreview(item)}
       >
-        <img src={item.thumbUrl || undefined} alt="" decoding="async" />
+        <Thumb media={item} size="tile" />
       </button>
       <div>
         <h2 className="inspector-title selectable">{item.filename}</h2>
-        <p className="text-secondary text-sm">{playbackNote(device, pick)}</p>
+        <p className="text-secondary text-sm">{playbackNote(item, device, pick)}</p>
       </div>
       {pick?.reason && <p className="text-secondary text-sm selectable">{pick.reason}</p>}
       {pick && pick.highlights.length > 0 && (
@@ -1007,6 +1147,7 @@ function DeviceLibrary({ device }: { device: DeviceInfo }) {
       media.filter((item) => (kind === 'all' || item.kind === kind) && matches(item, filters, picks)),
     [media, kind, filters, picks],
   );
+  const totals = useMemo(() => tallyMedia(media), [media]);
   // The grid orders by date itself.
   const items = useMemo(
     () => (mode === 'list' ? sortMedia(filtered, sort, picks) : filtered),
@@ -1064,7 +1205,7 @@ function DeviceLibrary({ device }: { device: DeviceInfo }) {
     content = loadingMedia ? (
       <EmptyState title={`Reading ${device.name}`} text="Large libraries can take a moment." />
     ) : (
-      <EmptyState title="No photos or videos here" text="Try another folder or device." />
+      <EmptyState title="No files here" text="Try another folder or device." />
     );
   } else if (items.length === 0) {
     content = (
@@ -1093,7 +1234,21 @@ function DeviceLibrary({ device }: { device: DeviceInfo }) {
 
   return (
     <>
-      <LibraryToolbar prefs={prefs} count={items.length} device={device} onChange={changePrefs} />
+      <LibraryToolbar
+        prefs={prefs}
+        count={items.length}
+        totals={totals}
+        device={device}
+        onChange={changePrefs}
+      />
+      {media.length > 0 && !mediaError && (
+        <SizeStrip
+          totals={totals}
+          shown={filtered}
+          kind={kind}
+          onKind={(next) => changePrefs({ kind: next })}
+        />
+      )}
       {device.status === 'mtp_fallback' && (
         <p className="notice-line truncate">
           Browsing over MTP. Playing a clip buffers just that file in .mosaic/temp_cache/ and
@@ -1124,7 +1279,7 @@ function DeviceLibrary({ device }: { device: DeviceInfo }) {
                 onPreview={preview}
               />
             ) : (
-              <p className="text-secondary text-sm">Select a photo or video to see its details.</p>
+              <p className="text-secondary text-sm">Select a file to see its details.</p>
             )}
           </aside>
         )}

@@ -90,6 +90,14 @@ const DEVICE_ICONS: Record<DeviceKind, LucideIcon> = {
   local_folder: Folder,
 };
 
+function folderTitle({ name, path, itemCount, totalBytes }: FolderNode): string {
+  const parts = [path || name, `${itemCount.toLocaleString('en-US')} items`];
+  if (totalBytes != null) {
+    parts.push(`${formatBytes(totalBytes)} (${totalBytes.toLocaleString('en-US')} bytes)`);
+  }
+  return parts.join(' · ');
+}
+
 function FolderBranch({ folders, depth }: { folders: FolderNode[]; depth: number }) {
   const { activePath, selectFolder } = useMosaicStore((s) => ({
     activePath: s.activeFolderPath,
@@ -104,16 +112,20 @@ function FolderBranch({ folders, depth }: { folders: FolderNode[]; depth: number
       toggled[folder.path] ?? (depth === 0 || !!activePath?.startsWith(`${folder.path}/`));
     return (
       <div key={folder.path}>
-        <div className={`folder-line ${hasChildren ? 'has-children' : ''}`}>
+        <div className="folder-line" style={{ '--depth': depth } as CSSProperties}>
           <button
             type="button"
             className="folder-row"
-            style={{ '--depth': depth } as CSSProperties}
-            title={`${folder.path || folder.name} · ${folder.itemCount.toLocaleString('en-US')} items`}
+            title={folderTitle(folder)}
             aria-current={folder.path === activePath || undefined}
             onClick={() => void selectFolder(folder.path)}
           >
-            <span className="truncate">{folder.name}</span>
+            <span className="folder-name truncate">{folder.name}</span>
+            <span className="folder-size">
+              {folder.totalBytes == null
+                ? folder.itemCount.toLocaleString('en-US')
+                : formatBytes(folder.totalBytes)}
+            </span>
           </button>
           {hasChildren && (
             <button

@@ -19,6 +19,7 @@ import type {
   StorageInventory,
   ThemePreset,
 } from '../../types/mosaic';
+import { isVisual } from './media';
 
 /* ---------- Theme ---------- */
 
@@ -115,18 +116,21 @@ export function promptContext(state: MosaicState, filterScope: string | null = n
 
 /* ---------- Copied originals ---------- */
 
-const KIND_BY_EXTENSION: Record<string, MediaKind> = Object.fromEntries([
-  ...['mov', 'mp4', 'm4v', 'avi', 'mkv', 'webm', '3gp', 'mts'].map((ext) => [ext, 'video']),
-  ...['heic', 'heif', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'tif', 'tiff', 'dng'].map((ext) => [
-    ext,
-    'photo',
-  ]),
-]);
+/** Same table as `media_type` in `src-tauri/src/devices/mod.rs`. Anything else is `other`. */
+const EXTENSIONS: readonly [MediaKind, string][] = [
+  ['photo', 'jpg jpeg heic heif png webp gif bmp tif tiff dng cr2 cr3 nef arw orf rw2 raw avif svg'],
+  ['video', 'mov mp4 m4v mkv avi webm mts m2ts ts 3gp wmv flv'],
+  ['audio', 'mp3 m4a wav aac flac ogg opus aiff aif alac wma caf amr mid midi'],
+];
+
+const KIND_BY_EXTENSION = new Map(
+  EXTENSIONS.flatMap(([kind, list]) => list.split(' ').map((ext) => [ext, kind] as const)),
+);
 
 export interface LocalCopy {
   entry: StorageEntry;
   pick: SelectionItem | null;
-  /** Plays the copy on this Mac. Null when the file is not a photo or video. */
+  /** Opens the copy on this Mac. Null when the bridge has no URL for it. */
   media: MediaItem | null;
 }
 
@@ -173,8 +177,8 @@ export function listLocalCopies({
       const pick = picks.get(entry.relativePath) ?? null;
       const original = pick ? originals.get(pick.mediaId) : undefined;
       const ext = entry.name.split('.').pop()?.toLowerCase() ?? '';
-      const kind = pick?.kind || KIND_BY_EXTENSION[ext];
-      if (!kind || !entry.streamUrl) return { entry, pick, media: null };
+      const kind = pick?.kind || KIND_BY_EXTENSION.get(ext) || 'other';
+      if (!entry.streamUrl) return { entry, pick, media: null };
 
       const media: MediaItem = {
         mimeType: '',
@@ -189,9 +193,10 @@ export function listLocalCopies({
         sizeBytes: entry.bytes,
         modifiedAt: entry.modifiedAt,
         durationSec: pick?.durationSec ?? original?.durationSec,
-        thumbUrl:
-          original?.thumbUrl ??
-          (pick ? deviceThumbUrl(pick, bridge) : kind === 'photo' ? entry.streamUrl : ''),
+        thumbUrl: isVisual(kind)
+          ? (original?.thumbUrl ??
+            (pick ? deviceThumbUrl(pick, bridge) : kind === 'photo' ? entry.streamUrl : ''))
+          : '',
         streamUrl: entry.streamUrl,
       };
       return { entry, pick, media };

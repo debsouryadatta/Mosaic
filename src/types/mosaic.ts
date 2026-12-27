@@ -39,7 +39,7 @@ export interface DeviceInfo {
   readOnly: boolean;
 }
 
-export type MediaKind = 'photo' | 'video';
+export type MediaKind = 'photo' | 'video' | 'audio' | 'other';
 export type MediaOrientation = 'vertical' | 'horizontal' | 'square';
 
 export interface MediaItem {
@@ -68,7 +68,9 @@ export interface MediaItem {
 export interface FolderNode {
   name: string;
   path: string;
+  /** Counts and bytes include nested folders. */
   itemCount: number;
+  totalBytes?: number;
   children: FolderNode[];
 }
 

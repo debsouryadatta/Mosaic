@@ -1,22 +1,23 @@
-import { CircleCheck, Film, Image, Play } from 'lucide-react';
+import { CircleCheck, Film, Play } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { formatBytes, formatDuration } from '../../lib/format';
 import { buildAgentPrompt } from '../../lib/prompts';
 import { getMosaicStore, isApprovedPick, useMosaicStore } from '../../store/useMosaicStore';
 import type { MediaItem } from '../../types/mosaic';
 import { entryPath, listLocalCopies, promptContext, type LocalCopy } from '../common/actions';
+import { FileArt, isTimed } from '../common/media';
 import { ConfirmButton, CopyButton, formatCount } from '../common/ui';
 
 /* ---------- Card ---------- */
 
-/** Static image only. A photo falls back to the copied file, a video to an icon. */
+/** Static image only. A photo falls back to the copied file, everything else to artwork. */
 function CopyThumb({ media }: { media: MediaItem | null }) {
   const [failures, setFailures] = useState(0);
   const sources = media
     ? [media.thumbUrl, media.kind === 'photo' ? media.streamUrl : ''].filter(Boolean)
     : [];
   const src = sources[failures];
-  if (!src) return media?.kind === 'photo' ? <Image size={22} /> : <Film size={22} />;
+  if (!src) return media ? <FileArt file={media} size="tile" /> : <Film size={22} />;
   return (
     <img
       src={src}
@@ -47,6 +48,10 @@ function CopyCard({ copy, shot, deviceName, isActive, onActivate }: CopyCardProp
 
   const index = String(shot).padStart(2, '0');
   const seconds = media?.durationSec ?? 0;
+  const badge =
+    media?.kind === 'photo'
+      ? 'Photo'
+      : media && isTimed(media.kind) && formatDuration(media.durationSec);
   const play = () => media && openPreview(media);
   const reveal = () => {
     const bucket = getMosaicStore().storage?.selectedMedia;
@@ -71,11 +76,7 @@ function CopyCard({ copy, shot, deviceName, isActive, onActivate }: CopyCardProp
       >
         <CopyThumb key={media?.thumbUrl} media={media} />
         <span className="shot-index">{index}</span>
-        {media && (
-          <span className="tile-duration">
-            {media.kind === 'photo' ? 'Photo' : formatDuration(seconds)}
-          </span>
-        )}
+        {badge && <span className="tile-duration">{badge}</span>}
         {seconds > 0 && pick && pick.highlights.length > 0 && (
           <span className="tile-highlights" aria-hidden>
             {pick.highlights.map(({ startSec, endSec }) => (
@@ -103,8 +104,8 @@ function CopyCard({ copy, shot, deviceName, isActive, onActivate }: CopyCardProp
         <div className="media-card-actions">
           {media && (
             <button type="button" className="link copy-play" onClick={play}>
-              <Play size={11} />
-              {media.kind === 'photo' ? 'View' : 'Play'}
+              {isTimed(media.kind) && <Play size={11} />}
+              {isTimed(media.kind) ? 'Play' : 'View'}
             </button>
           )}
           <button type="button" className="link" onClick={reveal}>

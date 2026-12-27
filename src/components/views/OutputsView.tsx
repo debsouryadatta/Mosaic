@@ -10,7 +10,7 @@ import {
   outputRelativePath,
   rememberOutput,
 } from '../common/actions';
-import { Stage, Transport, handlePlayerKey, isTyping, useVideoPlayer } from '../common/player';
+import { Stage, Transport, handlePlayerKey, isTyping, useMediaPlayer } from '../common/player';
 import { ConfirmButton, Disclosure, formatCount } from '../common/ui';
 
 type Framing = '9:16' | '16:9';
@@ -102,7 +102,7 @@ function Studio({ output }: { output: OutputFile }) {
   const [deleting, setDeleting] = useState(false);
 
   // One decoder at a time: the theater takes over while it is open.
-  const player = useVideoPlayer(theaterOpen ? null : output.streamUrl, {
+  const player = useMediaPlayer(theaterOpen ? null : output.streamUrl, {
     knownDuration: output.durationSec,
   });
 
@@ -205,7 +205,7 @@ function Studio({ output }: { output: OutputFile }) {
             crop={framing !== null && framing !== output.aspect}
             guides={showGuides}
           >
-            {!theaterOpen && <video {...player.videoProps} onClick={player.toggle} />}
+            {!theaterOpen && <video {...player.mediaProps} onClick={player.toggle} />}
           </Stage>
         </div>
       </div>

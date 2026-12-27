@@ -1,5 +1,6 @@
 import { Check, Maximize2, Pause, Play, Sparkle, X } from 'lucide-react';
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -7,6 +8,7 @@ import {
   type KeyboardEvent,
   type PointerEvent,
   type RefObject,
+  type SyntheticEvent,
 } from 'react';
 import { formatDuration, formatTimeRange } from '../../lib/format';
 import { buildAgentPrompt } from '../../lib/prompts';
@@ -27,6 +29,8 @@ import type {
   SelectionStatus,
 } from '../../types/mosaic';
 import { pulledEntryPath } from '../common/actions';
+import { FileArt, Thumb, Waveform, formatTag, isTimed, isVisual } from '../common/media';
+import { releaseMedia } from '../common/player';
 
 /* ---------- Review decisions, shared with the library ---------- */
 
@@ -100,7 +104,7 @@ function resolvePickMedia(
       mimeType: '',
       sizeBytes: item.sizeBytes,
       durationSec: item.durationSec,
-      thumbUrl: url(`/thumb/${devicePath}`),
+      thumbUrl: isVisual(item.kind) ? url(`/thumb/${devicePath}`) : '',
       streamUrl: useCopy
         ? url('/local/file', `bucket=selected_media&path=${encodeURIComponent(copied)}&`)
         : url(`/media/${devicePath}`),
@@ -110,24 +114,24 @@ function resolvePickMedia(
 
 /* ---------- Mini player ---------- */
 
-function seekAndPlay(video: HTMLVideoElement | null, time: number): void {
-  if (!video) return;
-  if (video.readyState >= HTMLMediaElement.HAVE_METADATA) video.currentTime = time;
+function seekAndPlay(element: HTMLMediaElement | null, time: number): void {
+  if (!element) return;
+  if (element.readyState >= HTMLMediaElement.HAVE_METADATA) element.currentTime = time;
   else {
-    video.addEventListener('loadedmetadata', () => (video.currentTime = time), { once: true });
+    element.addEventListener('loadedmetadata', () => (element.currentTime = time), { once: true });
   }
   // Rejects when the clip is switched before playback starts.
-  video.play().catch(() => {});
+  element.play().catch(() => {});
 }
 
 interface MiniPlayerProps {
   media: MediaItem;
   highlights: HighlightRange[];
-  videoRef: RefObject<HTMLVideoElement | null>;
+  mediaRef: RefObject<HTMLMediaElement | null>;
 }
 
-/** Mount this only while the preview theater is closed: one video decoder at a time. */
-function MiniPlayer({ media, highlights, videoRef }: MiniPlayerProps) {
+/** Mount this only while the preview theater is closed: one decoder at a time. */
+function MiniPlayer({ media, highlights, mediaRef }: MiniPlayerProps) {
   const [time, setTime] = useState(0);
   const [playing, setPlaying] = useState(false);
   const [failed, setFailed] = useState(false);
@@ -143,21 +147,24 @@ function MiniPlayer({ media, highlights, videoRef }: MiniPlayerProps) {
   // The source is set here, not in JSX, because the cleanup removes it and React would not put it
   // back when StrictMode runs the effect twice.
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.src = streamUrl;
-    return () => {
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
-    };
-  }, [streamUrl, videoRef]);
+    const element = mediaRef.current;
+    if (!element) return;
+    element.src = streamUrl;
+    return () => releaseMedia(element);
+  }, [streamUrl, mediaRef]);
+
+  const attach = useCallback(
+    (element: HTMLMediaElement | null) => {
+      mediaRef.current = element;
+    },
+    [mediaRef],
+  );
 
   const seek = (next: number) => {
-    const video = videoRef.current;
-    if (!video || duration <= 0) return;
-    video.currentTime = Math.min(duration, Math.max(0, next));
-    setTime(video.currentTime);
+    const element = mediaRef.current;
+    if (!element || duration <= 0) return;
+    element.currentTime = Math.min(duration, Math.max(0, next));
+    setTime(element.currentTime);
   };
 
   const seekToPointer = (event: PointerEvent<HTMLDivElement>) => {
@@ -173,10 +180,27 @@ function MiniPlayer({ media, highlights, videoRef }: MiniPlayerProps) {
   };
 
   const toggle = () => {
-    const video = videoRef.current;
-    if (!video) return;
-    if (video.paused) video.play().catch(() => {});
-    else video.pause();
+    const element = mediaRef.current;
+    if (!element) return;
+    if (element.paused) element.play().catch(() => {});
+    else element.pause();
+  };
+
+  const mediaProps = {
+    ref: attach,
+    // Over MTP any read buffers the whole clip, so wait until the user presses play.
+    preload: isMtp ? 'none' : 'metadata',
+    onPlay: () => setPlaying(true),
+    onPause: () => setPlaying(false),
+    onTimeUpdate: (event: SyntheticEvent<HTMLMediaElement>) =>
+      setTime(event.currentTarget.currentTime),
+    onLoadedMetadata: (event: SyntheticEvent<HTMLMediaElement>) => {
+      setFailed(false);
+      if (Number.isFinite(event.currentTarget.duration)) {
+        setDuration(event.currentTarget.duration);
+      }
+    },
+    onError: () => setFailed(true),
   };
 
   const percent = (seconds: number) =>
@@ -185,24 +209,19 @@ function MiniPlayer({ media, highlights, videoRef }: MiniPlayerProps) {
   return (
     <div className="mini-player">
       <div className="video-stage" onDoubleClick={() => openPreview(media, time)}>
-        <video
-          ref={videoRef}
-          poster={media.thumbUrl || undefined}
-          // Over MTP any read buffers the whole clip, so wait until the user presses play.
-          preload={isMtp ? 'none' : 'metadata'}
-          playsInline
-          onClick={toggle}
-          onPlay={() => setPlaying(true)}
-          onPause={() => setPlaying(false)}
-          onTimeUpdate={(event) => setTime(event.currentTarget.currentTime)}
-          onLoadedMetadata={(event) => {
-            setFailed(false);
-            if (Number.isFinite(event.currentTarget.duration)) {
-              setDuration(event.currentTarget.duration);
-            }
-          }}
-          onError={() => setFailed(true)}
-        />
+        {media.kind === 'audio' ? (
+          <>
+            <Waveform seed={media.filename} playing={playing} />
+            <audio {...mediaProps} />
+          </>
+        ) : (
+          <video
+            {...mediaProps}
+            poster={media.thumbUrl || undefined}
+            playsInline
+            onClick={toggle}
+          />
+        )}
         {failed && <p className="stage-message">This clip could not be played.</p>}
       </div>
       <div className="mini-transport">
@@ -257,6 +276,18 @@ function MiniPlayer({ media, highlights, videoRef }: MiniPlayerProps) {
           <Maximize2 size={14} />
         </button>
       </div>
+    </div>
+  );
+}
+
+function FileStage({ media }: { media: MediaItem }) {
+  const openPreview = useMosaicStore((s) => s.openPreview);
+  return (
+    <div className="video-stage" onDoubleClick={() => openPreview(media)}>
+      <FileArt file={media} size="stage" />
+      <button type="button" className="btn stage-open" onClick={() => openPreview(media)}>
+        Open Preview
+      </button>
     </div>
   );
 }
@@ -324,7 +355,7 @@ function NoteField({ item }: { item: SelectionItem }) {
 }
 
 function PickDetail({ item, media, isPlayable }: PickMedia & { item: SelectionItem }) {
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const mediaRef = useRef<HTMLMediaElement | null>(null);
   const { theaterOpen, updatePickStatus } = useMosaicStore((s) => ({
     theaterOpen: s.previewMedia !== null,
     updatePickStatus: s.updatePickStatus,
@@ -334,21 +365,23 @@ function PickDetail({ item, media, isPlayable }: PickMedia & { item: SelectionIt
   if (!isPlayable || theaterOpen) {
     stage = (
       <div className="video-stage">
-        {media.thumbUrl && <img src={media.thumbUrl} alt="" decoding="async" />}
+        <Thumb media={media} size="stage" />
         {!isPlayable && (
-          <p className="stage-message">Connect the device this clip is on to play it.</p>
+          <p className="stage-message">Connect the device this {isTimed(item.kind) ? 'clip is on to play it' : 'file is on to open it'}.</p>
         )}
       </div>
     );
-  } else if (item.kind === 'video') {
+  } else if (isTimed(item.kind)) {
     stage = (
       <MiniPlayer
         key={media.streamUrl}
         media={media}
         highlights={item.highlights}
-        videoRef={videoRef}
+        mediaRef={mediaRef}
       />
     );
+  } else if (item.kind === 'other') {
+    stage = <FileStage media={media} />;
   } else {
     stage = <PhotoStage key={media.streamUrl} media={media} />;
   }
@@ -372,8 +405,8 @@ function PickDetail({ item, media, isPlayable }: PickMedia & { item: SelectionIt
                 type="button"
                 className="chip"
                 title={label || undefined}
-                disabled={!isPlayable || item.kind !== 'video'}
-                onClick={() => seekAndPlay(videoRef.current, startSec)}
+                disabled={!isPlayable || !isTimed(item.kind)}
+                onClick={() => seekAndPlay(mediaRef.current, startSec)}
               >
                 <Play size={11} />
                 {formatTimeRange(startSec, endSec)}
@@ -409,9 +442,14 @@ function PickDetail({ item, media, isPlayable }: PickMedia & { item: SelectionIt
 
 /** Highlights are what the agent plans to use. Without any, the whole clip counts. */
 function beatSeconds(item: SelectionItem): number {
-  if (item.kind === 'photo') return 0;
+  if (!isTimed(item.kind)) return 0;
   if (item.highlights.length === 0) return item.durationSec ?? 0;
   return item.highlights.reduce((sum, { startSec, endSec }) => sum + Math.max(0, endSec - startSec), 0);
+}
+
+function beatLabel(item: SelectionItem): string {
+  if (isTimed(item.kind)) return `${beatSeconds(item).toFixed(1)}s`;
+  return item.kind === 'photo' ? 'Photo' : formatTag(item);
 }
 
 /** `01 · Hook` -> `Hook`. The strip numbers beats itself. */
@@ -449,7 +487,7 @@ function Storyboard({ beats, currentId, onSelect }: StoryboardProps) {
                 {String(index + 1).padStart(2, '0')} {beatName(item)}
               </span>
               <span className="text-secondary tabular">
-                {item.kind === 'photo' ? 'Photo' : `${beatSeconds(item).toFixed(1)}s`}
+                {beatLabel(item)}
               </span>
             </button>
           ))}
@@ -463,12 +501,12 @@ function Storyboard({ beats, currentId, onSelect }: StoryboardProps) {
 
 function PickRow({
   item,
-  thumbUrl,
+  media,
   isCurrent,
   onSelect,
 }: {
   item: SelectionItem;
-  thumbUrl: string;
+  media: MediaItem;
   isCurrent: boolean;
   onSelect: () => void;
 }) {
@@ -481,13 +519,7 @@ function PickRow({
       onClick={onSelect}
     >
       <span className="pick-thumb">
-        <img
-          className="thumb"
-          src={thumbUrl || undefined}
-          alt=""
-          loading="lazy"
-          decoding="async"
-        />
+        <Thumb media={media} size="badge" className="thumb" />
         {item.kind === 'video' && (
           <span className="tile-duration">{formatDuration(item.durationSec)}</span>
         )}
@@ -660,7 +692,7 @@ export function AiPicksView() {
             <PickRow
               key={item.mediaId}
               item={item}
-              thumbUrl={resolve(item).media.thumbUrl}
+              media={resolve(item).media}
               isCurrent={item === current}
               onSelect={() => setCursor({ id: item.mediaId, index })}
             />

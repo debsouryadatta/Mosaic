@@ -40,11 +40,16 @@ hidden until you ask for them. The wireframes are in [`design/wireframes/`](desi
 
 | Tab | What it is for |
 | --- | --- |
-| Library | Everything on the active device, by date or by folder. |
+| Library | Every file on the active device, by date or by folder, under All, Photos, Videos, Audio and Others. |
 | AI Picks | The agent's proposals with reasons and highlights. Approve, remove or leave a note. |
 | Selected | Approved clips and their verified copies. |
 | Outputs | Finished videos. |
 | Storage | Every byte Mosaic keeps on this Mac. |
+
+Above the files, the Library shows how much space the open folder or device uses and how it splits between photos,
+videos, audio and other files. Click a type to see only those files. In the sidebar, each folder shows its total
+size. Audio plays straight from the device like video does. Small text files and the first page of a PDF open in
+the preview.
 
 Storage shows the thumbnail cache (150 MB cap by default) and the `temp_cache/`, `selected_media/` and `output/`
 folders in the project's `.mosaic/` folder. You can delete one file, clear one group or clear everything. By

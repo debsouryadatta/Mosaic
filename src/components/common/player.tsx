@@ -1,6 +1,7 @@
-/** The video player shared by the preview theater and the Outputs studio. */
+/** The video and audio player shared by the preview theater and the Outputs studio. */
 import { Pause, Play, Volume2, VolumeX } from 'lucide-react';
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -13,10 +14,10 @@ import { formatDuration, formatTimeRange } from '../../lib/format';
 import type { HighlightRange, Maybe } from '../../types/mosaic';
 
 /** Stops playback and frees the decoder and its HTTP stream (ARCHITECTURE.md, anti-leak rules). */
-function releaseVideo(video: HTMLVideoElement): void {
-  video.pause();
-  video.removeAttribute('src');
-  video.load();
+export function releaseMedia(element: HTMLMediaElement): void {
+  element.pause();
+  element.removeAttribute('src');
+  element.load();
 }
 
 /** Survives clip changes, so muting one clip keeps the next one quiet. */
@@ -30,16 +31,19 @@ interface PlayerOptions {
 }
 
 /**
- * Drives one `<video {...player.videoProps}>`.
+ * Drives one `<video {...player.mediaProps}>` or `<audio {...player.mediaProps}>`.
  *
  * `src` is attached here instead of in JSX. React updates attributes before effect cleanups run,
  * so a cleanup that removes `src` would otherwise remove the next clip's URL.
  */
-export function useVideoPlayer(
+export function useMediaPlayer(
   src: string | null,
   { initialTime = 0, autoPlay = false, knownDuration }: PlayerOptions = {},
 ) {
-  const ref = useRef<HTMLVideoElement>(null);
+  const ref = useRef<HTMLMediaElement | null>(null);
+  const attach = useCallback((element: HTMLMediaElement | null) => {
+    ref.current = element;
+  }, []);
   /** Latest seek target while the element is busy, so scrubbing never queues USB reads. */
   const pendingSeek = useRef<number | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -54,12 +58,12 @@ export function useVideoPlayer(
   const duration = loadedDuration ?? knownDuration ?? 0;
 
   const seek = (seconds: number) => {
-    const video = ref.current;
-    if (!video) return;
+    const element = ref.current;
+    if (!element) return;
     const target = Math.min(Math.max(0, seconds), duration || Infinity);
     setTime(target);
-    if (video.readyState === 0 || video.seeking) pendingSeek.current = target;
-    else video.currentTime = target;
+    if (element.readyState === 0 || element.seeking) pendingSeek.current = target;
+    else element.currentTime = target;
   };
 
   const flushSeek = () => {
@@ -69,18 +73,18 @@ export function useVideoPlayer(
   };
 
   useEffect(() => {
-    const video = ref.current;
-    if (!video || !src) return;
+    const element = ref.current;
+    if (!element || !src) return;
     setPlaying(false);
     setLoadedDuration(null);
     setRatio(null);
     setFailed(false);
-    video.volume = sound.volume;
-    video.muted = sound.muted;
-    video.src = src;
+    element.volume = sound.volume;
+    element.muted = sound.muted;
+    element.src = src;
     // Rejected when the clip is closed early or autoplay is blocked. The play button still works.
-    if (autoPlay) video.play().catch(() => {});
-    return () => releaseVideo(video);
+    if (autoPlay) element.play().catch(() => {});
+    return () => releaseMedia(element);
   }, [src, autoPlay, attempt]);
 
   useEffect(() => {
@@ -90,10 +94,10 @@ export function useVideoPlayer(
   }, [src, initialTime]);
 
   const toggle = () => {
-    const video = ref.current;
-    if (!video) return;
-    if (video.paused) video.play().catch(() => {});
-    else video.pause();
+    const element = ref.current;
+    if (!element) return;
+    if (element.paused) element.play().catch(() => {});
+    else element.pause();
   };
 
   const setVolume = (value: number) => {
@@ -131,25 +135,27 @@ export function useVideoPlayer(
       pendingSeek.current = time;
       setAttempt((count) => count + 1);
     },
-    videoProps: {
-      ref,
+    mediaProps: {
+      ref: attach,
       playsInline: true,
       preload: 'metadata',
       onPlay: () => setPlaying(true),
       onPause: () => setPlaying(false),
       onSeeked: flushSeek,
       onLoadedMetadata: () => {
-        const video = ref.current;
-        if (!video) return;
-        if (Number.isFinite(video.duration)) setLoadedDuration(video.duration);
-        if (video.videoWidth > 0 && video.videoHeight > 0) {
-          setRatio(video.videoWidth / video.videoHeight);
+        const element = ref.current;
+        if (!element) return;
+        if (Number.isFinite(element.duration)) setLoadedDuration(element.duration);
+        if (element instanceof HTMLVideoElement) {
+          const { videoWidth, videoHeight } = element;
+          if (videoWidth > 0 && videoHeight > 0) setRatio(videoWidth / videoHeight);
         }
         flushSeek();
       },
       onTimeUpdate: () => {
-        const video = ref.current;
-        if (video && !video.seeking && pendingSeek.current === null) setTime(video.currentTime);
+        const element = ref.current;
+        if (!element || element.seeking || pendingSeek.current !== null) return;
+        setTime(element.currentTime);
       },
       onError: () => {
         if (ref.current?.hasAttribute('src')) setFailed(true);
@@ -158,7 +164,7 @@ export function useVideoPlayer(
   };
 }
 
-export type VideoPlayer = ReturnType<typeof useVideoPlayer>;
+export type MediaPlayer = ReturnType<typeof useMediaPlayer>;
 
 /* ---------- Keyboard ---------- */
 
@@ -170,7 +176,7 @@ export function isTyping(target: EventTarget | null): boolean {
 }
 
 /** Space, J, K and L. Returns true when the key was used. */
-export function handlePlayerKey(event: KeyboardEvent, player: VideoPlayer): boolean {
+export function handlePlayerKey(event: KeyboardEvent, player: MediaPlayer): boolean {
   if (event.metaKey || event.ctrlKey || event.altKey) return false;
   switch (event.key.toLowerCase()) {
     case ' ':
@@ -233,7 +239,7 @@ export function Stage({ ratio, crop = false, guides, children }: StageProps) {
 /* ---------- Transport ---------- */
 
 interface TransportProps {
-  player: VideoPlayer;
+  player: MediaPlayer;
   highlights?: readonly HighlightRange[];
 }
 

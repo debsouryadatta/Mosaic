@@ -11,7 +11,7 @@ const GUARANTEES: readonly { Icon: LucideIcon; title: string; text: string }[] =
   {
     Icon: Smartphone,
     title: 'iPhone opens read-only',
-    text: 'Photos and videos are read through AFC file handles opened in read mode.',
+    text: 'Every file is read through AFC file handles opened in read mode.',
   },
   {
     Icon: HardDrive,

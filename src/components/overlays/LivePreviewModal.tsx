@@ -1,6 +1,12 @@
 import { Check, ChevronLeft, ChevronRight, Info, Play } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { formatBytes, formatTimeRange, groupMediaByDate } from '../../lib/format';
+import {
+  formatBytes,
+  formatDuration,
+  formatShortDate,
+  formatTimeRange,
+  groupMediaByDate,
+} from '../../lib/format';
 import {
   getMosaicStore,
   isApprovedPick,
@@ -9,9 +15,11 @@ import {
 } from '../../store/useMosaicStore';
 import type { DeviceInfo, MediaItem, SelectionItem } from '../../types/mosaic';
 import { TEMP_FOLDER, listLocalCopies } from '../common/actions';
-import { Stage, Transport, handlePlayerKey, isTyping, useVideoPlayer } from '../common/player';
+import { FileArt, Waveform, formatTag, isTimed, isVisual } from '../common/media';
+import { Stage, Transport, handlePlayerKey, isTyping, useMediaPlayer, type MediaPlayer } from '../common/player';
 import { Disclosure, useModalFocus } from '../common/ui';
 import { STATUS_LABELS, approveAction, removeAction } from '../views/AiPicksView';
+import { getLibraryKind } from '../views/LibraryView';
 
 /** Says where the bytes come from. MTP cannot stream ranges, so it buffers one clip locally. */
 function sourceLabel(media: MediaItem, device: DeviceInfo | undefined): string {
@@ -46,8 +54,14 @@ function useSiblings(current: MediaItem): MediaItem[] {
         .sort((a, b) => a.order - b.order)
         .flatMap(({ mediaId }) => byId.get(mediaId) ?? []);
     }
-    return browseMode === 'all' ? groupMediaByDate(library).flatMap(({ items }) => items) : library;
-  }, [activeView, browseMode, library, selection, storage, bridge]);
+    const kind = getLibraryKind();
+    // The command palette can open a file that the current tab does not list.
+    const listed =
+      kind === 'all' || current.kind !== kind
+        ? library
+        : library.filter((item) => item.kind === kind);
+    return browseMode === 'all' ? groupMediaByDate(listed).flatMap(({ items }) => items) : listed;
+  }, [activeView, browseMode, library, selection, storage, bridge, current.kind]);
 
   return list.some(({ id }) => id === current.id) ? list : [current];
 }
@@ -97,13 +111,17 @@ function Inspector({ media, pick, onSeek }: InspectorProps) {
   const canReview = pick !== undefined || !isLocalCopy(media);
 
   const specs: [string, string | null | undefined][] = [
+    ['Format', isVisual(media.kind) ? null : formatTag(media)],
+    ['MIME type', isVisual(media.kind) ? null : media.mimeType],
     ['Resolution', media.width && media.height ? `${media.width} × ${media.height}` : null],
     ['Codec', media.codec?.toUpperCase()],
     ['Frame rate', media.fps ? `${Math.round(media.fps * 100) / 100} fps` : null],
+    ['Duration', media.kind === 'audio' ? formatDuration(media.durationSec) : null],
     ['Size', formatBytes(media.sizeBytes)],
+    ['Modified', media.kind === 'other' ? formatShortDate(media.modifiedAt) : null],
     ['Folder', media.folderPath || '/'],
     ['Stream', `HTTP 206 · ${publicUrl(media.streamUrl)}`],
-    ['Decoder', media.kind === 'video' ? '1 active, released on close' : 'None, still image'],
+    ['Decoder', isTimed(media.kind) ? '1 active, released on close' : 'None'],
   ];
 
   return (
@@ -113,7 +131,7 @@ function Inspector({ media, pick, onSeek }: InspectorProps) {
           {pick ? [STATUS_LABELS[pick.status], pick.role].filter(Boolean).join(' · ') : 'AI Note'}
         </h3>
         <p className="inspector-reason selectable">
-          {pick?.reason || 'The agent has not written a note for this clip.'}
+          {pick?.reason || 'The agent has not written a note for this file.'}
         </p>
         {pick && pick.highlights.length > 0 && (
           <div className="highlight-list">
@@ -122,7 +140,7 @@ function Inspector({ media, pick, onSeek }: InspectorProps) {
                 key={`${startSec}-${endSec}`}
                 type="button"
                 className="chip highlight-chip"
-                disabled={media.kind !== 'video'}
+                disabled={!isTimed(media.kind)}
                 onClick={() => onSeek(startSec)}
               >
                 <Play size={11} />
@@ -176,6 +194,112 @@ function Inspector({ media, pick, onSeek }: InspectorProps) {
   );
 }
 
+/* ---------- Audio and other files ---------- */
+
+function AudioStage({ media, player }: { media: MediaItem; player: MediaPlayer }) {
+  return (
+    <div className="audio-stage">
+      {/* Clicking the artwork plays and pauses, like clicking a video. */}
+      <div className="audio-art" onClick={player.toggle}>
+        <Waveform seed={media.filename} playing={player.playing} />
+      </div>
+      <h2 className="file-title selectable">{media.filename}</h2>
+      <p className="file-meta">
+        {[formatTag(media), media.codec?.toUpperCase(), formatBytes(media.sizeBytes)]
+          .filter((part, index, parts) => part && parts.indexOf(part) === index)
+          .join(' · ')}
+      </p>
+      <audio key={media.id} {...player.mediaProps} />
+    </div>
+  );
+}
+
+const TEXT_EXTENSIONS = new Set(
+  'txt md log json xml csv tsv srt vtt html yml yaml plist aae ini'.split(' '),
+);
+const MAX_TEXT_BYTES = 256 * 1024;
+const MAX_PDF_BYTES = 10 * 1024 * 1024;
+
+/** Contents of a small text file. Null while loading, when it is something else, or on failure. */
+function useTextPreview(media: MediaItem): string | null {
+  const [loaded, setLoaded] = useState<{ url: string; text: string } | null>(null);
+  const { streamUrl, sizeBytes } = media;
+  const isText =
+    (TEXT_EXTENSIONS.has(media.ext) || media.mimeType.startsWith('text/')) &&
+    sizeBytes > 0 &&
+    sizeBytes <= MAX_TEXT_BYTES;
+
+  useEffect(() => {
+    if (!isText || !streamUrl) return;
+    const request = new AbortController();
+    const load = async () => {
+      const response = await fetch(streamUrl, { signal: request.signal });
+      if (!response.ok) return;
+      const text = await response.text();
+      // Binary property lists and the like are not worth showing.
+      if (!text.includes('\0')) setLoaded({ url: streamUrl, text });
+    };
+    // The file card stays on screen when the text cannot be read.
+    load().catch(() => {});
+    return () => request.abort();
+  }, [isText, streamUrl]);
+
+  return loaded?.url === streamUrl ? loaded.text : null;
+}
+
+/** The web view draws the first page of a PDF as an image. Others fall back to the file card. */
+function PdfPage({ media, onError }: { media: MediaItem; onError: () => void }) {
+  return (
+    <img
+      className="file-page"
+      src={media.streamUrl}
+      alt={`First page of ${media.filename}`}
+      decoding="async"
+      onError={onError}
+    />
+  );
+}
+
+/** Mount with `key={media.id}`. */
+function FileStage({ media, device }: { media: MediaItem; device: DeviceInfo | undefined }) {
+  const text = useTextPreview(media);
+  const [pdfFailed, setPdfFailed] = useState(false);
+  const isPdf = media.ext === 'pdf' && media.sizeBytes <= MAX_PDF_BYTES && !pdfFailed;
+  const isLocal = isLocalCopy(media);
+  const details = [
+    formatTag(media),
+    formatBytes(media.sizeBytes),
+    media.mimeType,
+    media.modifiedAt && `Modified ${formatShortDate(media.modifiedAt)}`,
+  ];
+
+  return (
+    <div className="file-stage">
+      {text !== null && (
+        <pre className="file-text selectable" tabIndex={0}>
+          {text}
+        </pre>
+      )}
+      {isPdf && <PdfPage media={media} onError={() => setPdfFailed(true)} />}
+      {text === null && !isPdf && (
+        <div className="file-emblem">
+          <FileArt file={media} size="stage" />
+        </div>
+      )}
+      <h2 className="file-title selectable">{media.filename}</h2>
+      <p className="file-meta">{details.filter(Boolean).join(' · ')}</p>
+      <p className="file-path mono selectable">
+        {isLocal ? media.relativePath : [device?.name, media.relativePath].filter(Boolean).join(' › ')}
+      </p>
+      <p className="file-note">
+        {isLocal
+          ? 'Copy on this Mac. Reveal it in Finder to open it.'
+          : 'Read-only file on device — approve & pull to open locally'}
+      </p>
+    </div>
+  );
+}
+
 /* ---------- Theater ---------- */
 
 function Theater({ media }: { media: MediaItem }) {
@@ -196,7 +320,8 @@ function Theater({ media }: { media: MediaItem }) {
   const dialogRef = useModalFocus<HTMLDivElement>();
 
   const isVideo = media.kind === 'video';
-  const player = useVideoPlayer(isVideo ? media.streamUrl : null, {
+  const hasPlayer = isTimed(media.kind);
+  const player = useMediaPlayer(hasPlayer ? media.streamUrl : null, {
     initialTime,
     autoPlay: true,
     knownDuration: media.durationSec,
@@ -204,7 +329,7 @@ function Theater({ media }: { media: MediaItem }) {
 
   const loadedPhoto = photo?.id === media.id ? photo : null;
   const photoFailed = loadedPhoto !== null && loadedPhoto.ratio === null;
-  const failed = isVideo ? player.failed : photoFailed;
+  const failed = hasPlayer ? player.failed : photoFailed;
   const ratio =
     (isVideo ? player.ratio : loadedPhoto?.ratio) ||
     (media.width && media.height ? media.width / media.height : 16 / 9);
@@ -219,7 +344,7 @@ function Theater({ media }: { media: MediaItem }) {
 
   const onKey = (event: KeyboardEvent): boolean => {
     if (isTyping(event.target)) return false;
-    if (isVideo && handlePlayerKey(event, player)) return true;
+    if (hasPlayer && handlePlayerKey(event, player)) return true;
     if (event.metaKey || event.ctrlKey || event.altKey) return false;
     const onSlider =
       event.target instanceof Element && event.target.closest('input, [role="slider"]');
@@ -298,14 +423,16 @@ function Theater({ media }: { media: MediaItem }) {
             >
               <ChevronRight size={16} />
             </button>
-            <button
-              type="button"
-              className="btn-quiet"
-              aria-pressed={showGuides}
-              onClick={() => setGuides(!showGuides)}
-            >
-              Guides
-            </button>
+            {isVisual(media.kind) && (
+              <button
+                type="button"
+                className="btn-quiet"
+                aria-pressed={showGuides}
+                onClick={() => setGuides(!showGuides)}
+              >
+                Guides
+              </button>
+            )}
             <button
               type="button"
               className="btn-icon"
@@ -323,38 +450,48 @@ function Theater({ media }: { media: MediaItem }) {
             <div className="theater-stage">
               {failed ? (
                 <div className="stage-error" role="alert">
-                  <p>Mosaic could not open this {media.kind}. Check the cable, then try again.</p>
+                  <p>
+                    {media.kind === 'audio'
+                      ? 'Mosaic could not play this audio. Its format may not be supported, or the cable may be loose.'
+                      : `Mosaic could not open this ${media.kind}. Check the cable, then try again.`}
+                  </p>
                   <button
                     type="button"
                     className="btn"
-                    onClick={isVideo ? player.retry : () => setPhoto(null)}
+                    onClick={hasPlayer ? player.retry : () => setPhoto(null)}
                   >
                     Try Again
                   </button>
                 </div>
               ) : null}
               <div className="stage-host" hidden={failed}>
-                <Stage ratio={ratio} guides={showGuides}>
-                  {isVideo ? (
-                    <video key={media.id} {...player.videoProps} onClick={player.toggle} />
-                  ) : (
-                    !photoFailed && (
-                      <img
-                        key={media.id}
-                        src={media.streamUrl}
-                        alt={media.filename}
-                        decoding="async"
-                        onLoad={({ currentTarget: { naturalWidth, naturalHeight } }) =>
-                          setPhoto({ id: media.id, ratio: naturalWidth / naturalHeight || 1 })
-                        }
-                        onError={() => setPhoto({ id: media.id, ratio: null })}
-                      />
-                    )
-                  )}
-                </Stage>
+                {media.kind === 'audio' && <AudioStage media={media} player={player} />}
+                {media.kind === 'other' && (
+                  <FileStage key={media.id} media={media} device={device} />
+                )}
+                {isVisual(media.kind) && (
+                  <Stage ratio={ratio} guides={showGuides}>
+                    {isVideo ? (
+                      <video key={media.id} {...player.mediaProps} onClick={player.toggle} />
+                    ) : (
+                      !photoFailed && (
+                        <img
+                          key={media.id}
+                          src={media.streamUrl}
+                          alt={media.filename}
+                          decoding="async"
+                          onLoad={({ currentTarget: { naturalWidth, naturalHeight } }) =>
+                            setPhoto({ id: media.id, ratio: naturalWidth / naturalHeight || 1 })
+                          }
+                          onError={() => setPhoto({ id: media.id, ratio: null })}
+                        />
+                      )
+                    )}
+                  </Stage>
+                )}
               </div>
             </div>
-            {isVideo && <Transport player={player} highlights={pick?.highlights} />}
+            {hasPlayer && <Transport player={player} highlights={pick?.highlights} />}
           </div>
           {showInspector && <Inspector media={media} pick={pick} onSeek={player.seek} />}
         </div>
@@ -363,7 +500,7 @@ function Theater({ media }: { media: MediaItem }) {
   );
 }
 
-/** Live preview, always pure black. The only `<video>` in the app while it is open. */
+/** Live preview, always pure black. The only `<video>` or `<audio>` in the app while it is open. */
 export function LivePreviewModal() {
   const media = useMosaicStore((s) => s.previewMedia);
   return media && <Theater media={media} />;

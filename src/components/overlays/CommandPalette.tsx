@@ -6,7 +6,6 @@ import {
   Film,
   Folder,
   HardDrive,
-  Image,
   Images,
   Lock,
   Search,
@@ -21,6 +20,7 @@ import { formatBytes, formatDuration } from '../../lib/format';
 import { resolveTheme, selectPickCounts, useMosaicStore } from '../../store/useMosaicStore';
 import type { ActiveView } from '../../types/mosaic';
 import { THEMES, chooseTheme } from '../common/actions';
+import { KIND_LABELS, isTimed, mediaIcon } from '../common/media';
 import { useModalFocus } from '../common/ui';
 
 interface Command {
@@ -210,8 +210,8 @@ function useCommands(query: string): Command[] {
     ...clips.map((item): Command => ({
       id: `clip:${item.id}`,
       label: item.filename,
-      Icon: item.kind === 'video' ? Film : Image,
-      detail: item.kind === 'video' ? formatDuration(item.durationSec) : 'Photo',
+      Icon: mediaIcon(item),
+      detail: (isTimed(item.kind) && formatDuration(item.durationSec)) || KIND_LABELS[item.kind],
       run: () => store.openPreview(item),
     })),
   ];
