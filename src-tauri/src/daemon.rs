@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 
 use crate::devices::{DeviceError, DeviceResult};
-use crate::tools;
+use crate::{platform, tools};
 
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
@@ -36,9 +36,12 @@ pub struct HelperDaemon {
     pid_file: PathBuf,
     state: Mutex<State>,
     stopped: AtomicBool,
+    /// Wakes a start that is still in progress, so quitting does not wait for it.
+    stopping: Notify,
 }
 
-/// The interpreter that owns pymobiledevice3, from its launcher's shebang.
+/// The interpreter that owns pymobiledevice3: from its launcher's shebang, or uv's tool folder.
+#[cfg(unix)]
 pub fn find_python() -> Option<PathBuf> {
     let from_shebang = tools::find_binary("pymobiledevice3").and_then(|launcher| {
         let bytes = std::fs::read(launcher).ok()?;
@@ -49,9 +52,20 @@ pub fn find_python() -> Option<PathBuf> {
     [from_shebang, fallback].into_iter().flatten().find(|path| tools::is_executable(path))
 }
 
+/// The interpreter that owns pymobiledevice3: next to its launcher, or in uv's tool folder.
+#[cfg(windows)]
+pub fn find_python() -> Option<PathBuf> {
+    let sibling = tools::find_binary("pymobiledevice3").map(|launcher| launcher.with_file_name("python.exe"));
+    let installed = [dirs::data_dir(), dirs::data_local_dir()]
+        .map(|data| data.map(|data| data.join(r"uv\tools\pymobiledevice3\Scripts\python.exe")));
+    // uv's folder first: a launcher copied into `.local\bin` may sit next to another Python.
+    installed.into_iter().chain([sibling]).flatten().find(|path| tools::is_executable(path))
+}
+
 impl HelperDaemon {
     pub fn new(script: Option<PathBuf>, pid_file: PathBuf) -> Self {
-        Self { script, pid_file, state: Mutex::default(), stopped: AtomicBool::new(false) }
+        let (state, stopping) = (Mutex::default(), Notify::new());
+        Self { script, pid_file, state, stopped: AtomicBool::new(false), stopping }
     }
 
     /// Returns the live endpoint, starting or restarting the helper when needed.
@@ -94,7 +108,9 @@ impl HelperDaemon {
 
         // Port 0 lets the helper pick a free port and report it, which cannot race. The token
         // travels in the environment because arguments are visible to every user through `ps`.
-        let mut child = Command::new(python)
+        let mut command = Command::new(python);
+        platform::hide_console(&mut command);
+        let mut child = command
             .arg(script)
             .args(["--serve", "--port", "0"])
             .env("MOSAIC_HELPER_TOKEN", hex::encode(rand::random::<[u8; 32]>()))
@@ -115,8 +131,15 @@ impl HelperDaemon {
                 }
             }
             None
-        })
-        .await;
+        });
+        let ready = tokio::select! {
+            ready = ready => ready,
+            () = self.stopping.notified() => {
+                // Dropping the handle ends the process.
+                let _ = std::fs::remove_file(&self.pid_file);
+                return Err(unavailable("Mosaic is closing."));
+            }
+        };
         match ready {
             Ok(Some(endpoint)) => Ok((child, endpoint)),
             _ => Err(unavailable("The iPhone bridge did not start.")),
@@ -127,19 +150,18 @@ impl HelperDaemon {
     /// script *and* has lost its parent qualifies, so a second Mosaic window is unaffected.
     async fn stop_orphan(&self) {
         let Some(pid) = read_pid(&self.pid_file) else { return };
-        let query = ["-o", "ppid=,command=", "-p", &pid.to_string()];
-        let Some(line) = tools::stdout("ps", &query, Duration::from_secs(3)).await else { return };
-        if line.starts_with("1 ") && line.contains(SCRIPT_NAME) {
-            signal(pid, libc::SIGTERM);
+        if platform::orphan_command(pid).await.is_some_and(|command| command.contains(SCRIPT_NAME)) {
+            platform::terminate(pid);
         }
     }
 
     pub async fn shutdown(&self) {
         self.stopped.store(true, Ordering::SeqCst);
+        self.stopping.notify_one();
         let mut state = self.state.lock().await;
         if let Some((mut child, _)) = state.running.take() {
             if let Some(pid) = child.id() {
-                signal(pid as i32, libc::SIGTERM);
+                platform::terminate(pid);
             }
             // The helper closes its device sessions on SIGTERM; do not wait on it forever.
             if tokio::time::timeout(Duration::from_secs(3), child.wait()).await.is_err() {
@@ -150,15 +172,8 @@ impl HelperDaemon {
     }
 }
 
-fn read_pid(path: &Path) -> Option<i32> {
+fn read_pid(path: &Path) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok().filter(|pid| *pid > 1)
-}
-
-fn signal(pid: i32, signal: i32) {
-    // SAFETY: `kill` takes plain integers and has no memory effects in this process.
-    unsafe {
-        libc::kill(pid, signal);
-    }
 }
 
 #[cfg(test)]
@@ -166,6 +181,7 @@ mod tests {
     use super::*;
 
     /// Runs only where the helper and pymobiledevice3 are installed; needs no iPhone.
+    #[cfg(unix)]
     #[tokio::test]
     async fn starts_restarts_and_stops_the_real_helper() {
         let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts").join(SCRIPT_NAME);
@@ -180,15 +196,38 @@ mod tests {
         assert_eq!(daemon.endpoint().await.unwrap().base_url, first.base_url, "stays warm");
 
         let pid = read_pid(&daemon.pid_file).unwrap();
-        signal(pid, libc::SIGKILL);
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
         tokio::time::sleep(Duration::from_millis(300)).await;
         let second = daemon.endpoint().await.unwrap();
         assert_ne!(second.token, first.token, "restarted after a crash");
 
         let pid = read_pid(&daemon.pid_file).unwrap();
         daemon.shutdown().await;
-        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "no helper survives shutdown");
+        assert_eq!(unsafe { libc::kill(pid as i32, 0) }, -1, "no helper survives shutdown");
         assert!(daemon.endpoint().await.is_err(), "never restarts while quitting");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quitting_interrupts_a_slow_start() {
+        if find_python().is_none() {
+            eprintln!("skipped: pymobiledevice3 is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("slow.py");
+        std::fs::write(&script, "import time\ntime.sleep(60)\n").unwrap();
+        let daemon = std::sync::Arc::new(HelperDaemon::new(Some(script), dir.path().join("helper.pid")));
+        let starting = tokio::spawn({
+            let daemon = daemon.clone();
+            async move { daemon.endpoint().await.map(drop) }
+        });
+        while !daemon.pid_file.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), daemon.shutdown()).await.expect("quits promptly");
+        assert!(starting.await.unwrap().is_err());
+        assert!(!daemon.pid_file.exists());
     }
 
     #[tokio::test]

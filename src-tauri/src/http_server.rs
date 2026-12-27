@@ -10,11 +10,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::devices::{extension, media_type, DeviceError, DeviceResult};
 use crate::models::BridgeInfo;
+use crate::platform;
 use crate::range::{file_response, StreamRequest};
 use crate::state::AppCore;
 use crate::storage;
@@ -77,6 +78,10 @@ async fn health(State(core): Core) -> Response {
         "ok": true,
         "workspace": core.workspace(),
         "bridgePort": core.urls.bridge().map(|b| b.port),
+        "mode": core.mode,
+        "pid": std::process::id(),
+        "os": platform::os_id(),
+        "autoApprove": core.settings().auto_approve,
     }))
     .into_response()
 }
@@ -172,6 +177,30 @@ async fn clean_temp(State(core): Core) -> DeviceResult<Response> {
     Ok(Json(core.clear_storage("temp_cache").await.map_err(internal)?).into_response())
 }
 
+async fn settings(State(core): Core) -> Response {
+    Json(core.settings()).into_response()
+}
+
+/// Takes any subset of the settings and answers with all of them.
+async fn update_settings(State(core): Core, body: Bytes) -> DeviceResult<Response> {
+    let refused = |message: String| DeviceError::new(400, message);
+    let changes: Value = serde_json::from_slice(&body)
+        .map_err(|_| refused("Expected JSON like {\"autoApprove\": false}.".into()))?;
+    Ok(Json(core.patch_settings(changes, "agent").await.map_err(refused)?).into_response())
+}
+
+/// Only headless mode can be stopped from outside. The window belongs to the user.
+async fn shutdown(State(core): Core) -> Response {
+    if core.mode != "headless" {
+        let message = "Mosaic is running in desktop UI mode. Close the app window to quit.";
+        let body = json!({ "ok": false, "error": "desktop_mode", "message": message });
+        return (StatusCode::CONFLICT, Json(body)).into_response();
+    }
+    // Stopping lets open responses finish, this one included.
+    core.stop_requested.notify_one();
+    Json(json!({ "ok": true, "stopping": true })).into_response()
+}
+
 pub fn router(core: Arc<AppCore>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(ORIGINS.map(HeaderValue::from_static)))
@@ -189,6 +218,8 @@ pub fn router(core: Arc<AppCore>) -> Router {
         .route("/local/file", get(local_file))
         .route("/api/pull-approved", post(pull_approved))
         .route("/api/clean-temp", post(clean_temp))
+        .route("/api/settings", get(settings).post(update_settings))
+        .route("/api/shutdown", post(shutdown))
         .layer(middleware::from_fn_with_state(core.clone(), guard))
         // Outermost, so preflight requests are answered before the token check.
         .layer(cors)
@@ -206,11 +237,16 @@ pub async fn start(core: &Arc<AppCore>) -> std::io::Result<BridgeInfo> {
     };
     core.urls.set(bridge.clone());
     let app = router(core.clone());
-    tokio::spawn(async move {
-        if let Err(error) = axum::serve(listener, app).await {
-            eprintln!("mosaic: media server stopped: {error}");
+    let mut closing = core.closing.subscribe();
+    let server = tokio::spawn(async move {
+        let stop = async move {
+            let _ = closing.wait_for(|closing| *closing).await;
+        };
+        if let Err(error) = axum::serve(listener, app).with_graceful_shutdown(stop).await {
+            log!("media server stopped: {error}");
         }
     });
+    *core.server.lock().unwrap_or_else(|e| e.into_inner()) = Some(server);
     Ok(bridge)
 }
 
@@ -221,12 +257,11 @@ mod tests {
     use std::time::Duration;
 
     use reqwest::{Client, Response, StatusCode};
-    use serde_json::Value;
 
     use super::*;
     use crate::models::{MediaItem, PullResult, SelectionFile, SelectionItem, StatusFile};
     use crate::state::Paths;
-    use crate::workspace::{bridge_path, data_dir, read_json, status_path, write_json};
+    use crate::workspace::{bridge_path, data_dir, read_json, settings_path, status_path, write_json};
 
     type Events = Arc<Mutex<Vec<(String, Value)>>>;
 
@@ -244,6 +279,10 @@ mod tests {
         }
 
         async fn with_assets(assets: Vec<PathBuf>) -> Self {
+            Self::with_mode(assets, "desktop").await
+        }
+
+        async fn with_mode(assets: Vec<PathBuf>, mode: &'static str) -> Self {
             let dir = tempfile::tempdir().unwrap();
             let events = Events::default();
             let sink = events.clone();
@@ -254,6 +293,7 @@ mod tests {
                     volumes_root: dir.path().join("no-volumes"),
                     assets,
                 },
+                mode,
                 Arc::new(move |event, payload| sink.lock().unwrap().push((event.into(), payload))),
             )
             .unwrap();
@@ -275,6 +315,13 @@ mod tests {
             std::fs::write(device.join("IMG #1.MOV"), bytes).unwrap();
             let root = self.dir.path().join("device");
             self.core.devices.volumes.add_local_folder(&root).await.unwrap().id
+        }
+
+        async fn post(&self, path: &str, body: &str) -> (StatusCode, Value) {
+            let request = self.client.post(format!("{}{path}", self.bridge.base_url));
+            let request = request.bearer_auth(&self.bridge.token).body(body.to_string());
+            let response = request.send().await.unwrap();
+            (response.status(), response.json().await.unwrap())
         }
 
         async fn get(&self, url: &str, range: Option<&str>) -> Response {
@@ -345,13 +392,20 @@ mod tests {
         let base = &app.bridge.base_url;
         assert_eq!(app.bridge.token.len(), 64);
         assert_eq!(app.get(&format!("{base}/health"), None).await.status(), 200);
-        for path in
-            ["/api/devices", "/media/a/b.mov", "/thumb/a/b.mov", "/local/file?bucket=output&path=a", "/nope"]
-        {
+        for path in [
+            "/api/devices",
+            "/api/settings",
+            "/media/a/b.mov",
+            "/thumb/a/b.mov",
+            "/local/file?bucket=output&path=a",
+            "/nope",
+        ] {
             assert_eq!(app.get(&format!("{base}{path}"), None).await.status(), 401, "{path}");
         }
-        let post = app.client.post(format!("{base}/api/clean-temp")).send().await.unwrap();
-        assert_eq!(post.status(), 401);
+        for path in ["/api/clean-temp", "/api/settings", "/api/shutdown"] {
+            let post = app.client.post(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(post.status(), 401, "{path}");
+        }
         assert_eq!(app.get(&format!("{base}/api/devices?token=wrong"), None).await.status(), 401);
         let url = format!("{base}/api/devices");
         assert_eq!(app.client.get(&url).bearer_auth(&app.bridge.token).send().await.unwrap().status(), 200);
@@ -556,7 +610,11 @@ mod tests {
         assert_eq!((refused.pulled.len(), refused.failed.len()), (0, 1));
         assert_eq!(std::fs::read_dir(data_dir(&ws).join("selected_media")).unwrap().count(), 0);
 
-        app.core.save_selection(save("approved")).await.unwrap();
+        let (saved, count) = app.core.approve_pending([item.id.clone()].into()).await.unwrap();
+        assert_eq!(count, 1);
+        assert!(saved.items[0].is_approved());
+        app.wait_for("selection:updated", |s| s["items"][0]["status"] == "approved").await;
+        assert_eq!(std::fs::read_dir(data_dir(&ws).join("selected_media")).unwrap().count(), 0);
         let first = pull().await;
         assert_eq!((first.pulled.len(), first.total_bytes), (1, 1000), "{first:?}");
         let copy = data_dir(&ws).join("selected_media/IMG #1.MOV");
@@ -630,8 +688,10 @@ mod tests {
         app.wait_for("storage:updated", |s| s["tempCache"]["bytes"] == 5).await;
         assert!(data_dir(&ws).join("temp_cache/frames/1.jpg").exists(), "still rendering");
 
+        std::fs::write(data_dir(&ws).join("output/finished.mp4"), b"test").unwrap();
         write("completed");
         app.wait_for("status:updated", |s| s["state"] == "completed" && !s["tempClearedAt"].is_null()).await;
+        app.wait_for("outputs:updated", |files| files[0]["name"] == "finished.mp4").await;
         assert!(
             !data_dir(&ws).join("temp_cache/frames").exists() && data_dir(&ws).join("temp_cache").is_dir()
         );
@@ -647,11 +707,86 @@ mod tests {
             let ws = app.open_workspace().await;
             let mut settings = app.core.settings();
             settings.auto_clear_temp_on_quit = clear;
-            app.core.update_settings(settings).await;
+            app.core.patch_settings(serde_json::to_value(settings).unwrap(), "user").await.unwrap();
             std::fs::write(data_dir(&ws).join("temp_cache/a.wav"), b"x").unwrap();
             app.core.shutdown().await;
             assert_eq!(data_dir(&ws).join("temp_cache/a.wav").exists(), !clear);
         }
+    }
+
+    #[tokio::test]
+    async fn health_describes_the_running_mosaic() {
+        for mode in ["desktop", "headless"] {
+            let app = App::with_mode(Vec::new(), mode).await;
+            let url = format!("{}/health", app.bridge.base_url);
+            let health: Value = app.get(&url, None).await.json().await.unwrap();
+            assert_eq!((&health["ok"], &health["mode"]), (&json!(true), &json!(mode)));
+            assert_eq!(health["pid"], std::process::id());
+            assert_eq!((&health["os"], &health["autoApprove"]), (&json!(platform::os_id()), &json!(true)));
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_approval_follows_the_app_the_api_and_the_workspace_file() {
+        let app = App::start().await;
+        let ws = app.open_workspace().await;
+        let file = || read_json::<Value>(&settings_path(&ws)).unwrap().unwrap();
+        let config = || read_json::<Value>(&app.dir.path().join("config/config.json")).unwrap().unwrap();
+        assert_eq!((&file()["autoApprove"], &file()["updatedBy"]), (&json!(true), &json!("user")));
+
+        // The API changes one field and keeps the rest.
+        let (status, saved) = app.post("/api/settings", r#"{"autoApprove":false}"#).await;
+        assert_eq!((status, &saved["autoApprove"]), (StatusCode::OK, &json!(false)));
+        assert_eq!(saved["theme"], app.core.settings().theme);
+        assert_eq!((&file()["autoApprove"], &file()["updatedBy"]), (&json!(false), &json!("agent")));
+        assert_eq!(config()["settings"]["autoApprove"], false);
+        app.wait_for("settings:updated", |s| s["autoApprove"] == false).await;
+        let (_, saved) = app.post("/api/settings", r#"{"theme":"light-paper"}"#).await;
+        assert_eq!(saved["autoApprove"], false, "a caller that leaves it out does not turn it on");
+        let url = format!("{}/api/settings?token={}", app.bridge.base_url, app.bridge.token);
+        assert_eq!(app.get(&url, None).await.json::<Value>().await.unwrap(), saved);
+        for bad in ["", "[]", "{", r#"{"autoApprove":"yes"}"#, r#"{"autoApprove":null}"#] {
+            assert_eq!(app.post("/api/settings", bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert!(!app.core.settings().auto_approve);
+
+        // The window.
+        app.core.patch_settings(json!({ "autoApprove": true }), "user").await.unwrap();
+        assert_eq!((&file()["autoApprove"], &file()["updatedBy"]), (&json!(true), &json!("user")));
+
+        // `media-bridge` writes the file itself when it does not go through the app.
+        app.events.lock().unwrap().clear();
+        write_json(&settings_path(&ws), &json!({ "version": 1, "autoApprove": false }), 0o644).unwrap();
+        app.wait_for("settings:updated", |s| s["autoApprove"] == false).await;
+        assert!(!app.core.settings().auto_approve);
+        assert_eq!(config()["settings"]["autoApprove"], false);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_brings_its_own_auto_approval() {
+        let app = App::start().await;
+        let careful = app.dir.path().join("careful");
+        std::fs::create_dir_all(data_dir(&careful)).unwrap();
+        write_json(&settings_path(&careful), &json!({ "version": 1, "autoApprove": false }), 0o644).unwrap();
+        app.core.open_workspace(careful.to_str().unwrap()).await.unwrap();
+        app.wait_for("settings:updated", |s| s["autoApprove"] == false).await;
+        let ws = app.open_workspace().await;
+        let shared: Value = read_json(&settings_path(&ws)).unwrap().unwrap();
+        assert_eq!(shared["autoApprove"], false, "a new workspace starts with the current choice");
+    }
+
+    #[tokio::test]
+    async fn only_headless_mode_can_be_stopped_over_http() {
+        let desktop = App::start().await;
+        let (status, body) = desktop.post("/api/shutdown", "").await;
+        assert_eq!((status, &body["error"]), (StatusCode::CONFLICT, &json!("desktop_mode")));
+        let headless = App::with_mode(Vec::new(), "headless").await;
+        let (status, body) = headless.post("/api/shutdown", "").await;
+        assert_eq!((status, body), (StatusCode::OK, json!({ "ok": true, "stopping": true })));
+        let soon = Duration::from_secs(2);
+        assert!(tokio::time::timeout(soon, headless.core.stop_requested.notified()).await.is_ok());
+        let never = Duration::from_millis(100);
+        assert!(tokio::time::timeout(never, desktop.core.stop_requested.notified()).await.is_err());
     }
 
     #[tokio::test]
@@ -660,8 +795,24 @@ mod tests {
         app.open_workspace().await;
         let report = app.core.health_report().await;
         let ids: Vec<_> = report.checks.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["ffmpeg", "pymobiledevice3", "iccore", "adb", "libmtp", "volumes", "bridge"]);
-        assert_eq!((report.required_total, report.overall_total), (5, 7));
+        let own: &[&str] = match platform::os_id() {
+            "macos" => &["iccore"],
+            "linux" => &["usbmuxd", "photo_tools"],
+            _ => &["photo_tools"],
+        };
+        let expected =
+            [&["ffmpeg", "pymobiledevice3"], own, &["adb", "libmtp", "volumes", "editing_tools", "bridge"]];
+        assert_eq!(ids, expected.concat());
+        assert_eq!(report.overall_total as usize, ids.len());
+        assert_eq!(report.required_total, if platform::os_id() == "windows" { 4 } else { 5 });
+        let summary = &report.system_summary;
+        assert_eq!((summary.os.as_str(), summary.mode.as_str()), (platform::os_id(), "desktop"));
+        for check in &report.checks {
+            assert!(
+                matches!(check.id.as_str(), "editing_tools" | "photo_tools" | "adb" | "libmtp")
+                    != check.required
+            );
+        }
         let bridge = report.checks.last().unwrap();
         assert_eq!((bridge.status.as_str(), report.system_summary.workspace_files_ready), ("ready", true));
         println!("{}", serde_json::to_string_pretty(&report).unwrap());

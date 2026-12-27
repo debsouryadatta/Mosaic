@@ -5,20 +5,58 @@ use std::time::{Duration, Instant};
 
 use crate::daemon;
 use crate::models::{now_iso, HealthCheckItem, HealthReport, SystemSummary};
+use crate::platform;
 use crate::state::AppCore;
 use crate::tools;
 use crate::workspace;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// Shown when `ps` cannot be read.
-const FALLBACK_RSS_MB: f64 = 24.0;
+#[cfg(target_os = "macos")]
 const ICCORE: &str = "helpers/iccore/.build/release/mosaic-iccore";
+
+/// Fedora's own ffmpeg-free cannot decode the HEVC video that iPhones record. `media-bridge
+/// check-tools` gives the same command.
+const RPM_FUSION_FFMPEG: &str = "$ sudo dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm && sudo dnf install -y --allowerasing ffmpeg";
+
+/// What a tool is called in each package manager. Empty where it is not packaged, and "$ " starts
+/// a complete command.
+#[derive(Default)]
+struct Packages {
+    brew: &'static str,
+    apt: &'static str,
+    dnf: &'static str,
+    pacman: &'static str,
+    winget: &'static str,
+}
+
+impl Packages {
+    /// The command for this system, or `None` when there is nothing to install from.
+    fn install(&self) -> Option<String> {
+        let (command, package) = match platform::os_id() {
+            "macos" => ("brew install", self.brew),
+            "windows" => ("winget install", self.winget),
+            _ => {
+                let managers = [
+                    ("apt", "sudo apt install", self.apt),
+                    ("dnf", "sudo dnf install", self.dnf),
+                    ("pacman", "sudo pacman -S", self.pacman),
+                ];
+                let found = managers.into_iter().find(|(tool, ..)| tools::find_binary(tool).is_some());
+                found.map(|(_, command, package)| (command, package))?
+            }
+        };
+        if let Some(complete) = package.strip_prefix("$ ") {
+            return Some(complete.into());
+        }
+        (!package.is_empty()).then(|| format!("{command} {package}"))
+    }
+}
 
 struct Check {
     id: &'static str,
     name: &'static str,
     required: bool,
-    install: Option<&'static str>,
+    install: Option<String>,
 }
 
 impl Check {
@@ -35,7 +73,7 @@ impl Check {
             subtext: Some(subtext.into()),
             required: self.required,
             status: status.into(),
-            install_command: if ready { None } else { self.install.map(str::to_string) },
+            install_command: if ready { None } else { self.install.clone() },
             path: path.map(|p| p.to_string_lossy().into_owned()),
         }
     }
@@ -58,7 +96,14 @@ async fn ffmpeg() -> HealthCheckItem {
         id: "ffmpeg",
         name: "FFmpeg & FFprobe",
         required: true,
-        install: Some("brew install ffmpeg"),
+        install: Packages {
+            brew: "ffmpeg",
+            apt: "ffmpeg",
+            dnf: RPM_FUSION_FFMPEG,
+            pacman: "ffmpeg",
+            winget: "Gyan.FFmpeg",
+        }
+        .install(),
     };
     let (Some(path), Some(_)) = (tools::find_binary("ffmpeg"), tools::find_binary("ffprobe")) else {
         return check.result(
@@ -73,14 +118,41 @@ async fn ffmpeg() -> HealthCheckItem {
         tools::stdout("ffmpeg", &["-hide_banner", "-encoders"], TIMEOUT),
         tools::stdout("ffprobe", &["-version"], TIMEOUT),
     );
-    // Installed is not enough: a broken Homebrew link still leaves an executable behind.
+    // Installed is not enough: a broken package link still leaves an executable behind.
     let (Some(version), Some(_)) = (version, probe) else {
         return check.result(false, "Installed, but does not run".into(), "Reinstall FFmpeg", Some(&path));
     };
-    let hardware = encoders.is_some_and(|e| e.contains("hevc_videotoolbox"));
-    let subtext = if hardware { "Hardware VideoToolbox HEVC available" } else { "Software encoding only" };
+    let subtext = describe_encoders(platform::os_id(), &encoders.unwrap_or_default(), |device| {
+        Path::new(device).exists()
+    });
     let version = first_line(&version).split_whitespace().nth(2);
-    check.result(true, versioned(version, &path), subtext, Some(&path))
+    check.result(true, versioned(version, &path), &subtext, Some(&path))
+}
+
+/// Hardware encoders this ffmpeg was built with. On Linux also requires the graphics device,
+/// because distributions build in all of them. Windows offers no equally cheap check.
+fn describe_encoders(os: &str, encoders: &str, exists: impl Fn(&str) -> bool) -> String {
+    const DRI: &str = "/dev/dri/renderD128";
+    if os == "macos" {
+        let hardware = encoders.contains("hevc_videotoolbox");
+        return if hardware { "Hardware VideoToolbox HEVC available" } else { "Software encoding only" }
+            .into();
+    }
+    let known: &[(&str, &str, &str)] = if os == "windows" {
+        &[("_nvenc", "NVENC", ""), ("_amf", "AMF", ""), ("_qsv", "QSV", "")]
+    } else {
+        &[("_nvenc", "NVENC", "/dev/nvidia0"), ("_vaapi", "VAAPI", DRI), ("_qsv", "QSV", DRI)]
+    };
+    let found: Vec<_> = known
+        .iter()
+        .filter(|(suffix, _, device)| encoders.contains(suffix) && (device.is_empty() || exists(device)))
+        .map(|(_, name, _)| *name)
+        .collect();
+    match (found.is_empty(), os) {
+        (true, _) => "Software encoding only".into(),
+        (false, "windows") => format!("Includes {} for a matching graphics card", found.join(", ")),
+        (false, _) => format!("Hardware encoding with {} available", found.join(", ")),
+    }
 }
 
 async fn pymobiledevice3() -> HealthCheckItem {
@@ -88,7 +160,7 @@ async fn pymobiledevice3() -> HealthCheckItem {
         id: "pymobiledevice3",
         name: "iPhone bridge (pymobiledevice3)",
         required: true,
-        install: Some("uv tool install pymobiledevice3==11.84.0"),
+        install: Some("uv tool install pymobiledevice3==11.84.0 --with starlette --with uvicorn".into()),
     };
     let Some(python) = daemon::find_python() else {
         return check.result(false, "Not installed".into(), "Needed to browse iPhones over USB", None);
@@ -109,12 +181,13 @@ async fn pymobiledevice3() -> HealthCheckItem {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn iccore(core: &AppCore) -> HealthCheckItem {
     let check = Check {
         id: "iccore",
         name: "ImageCaptureCore helper",
         required: true,
-        install: Some("swift build -c release --package-path helpers/iccore"),
+        install: Some("swift build -c release --package-path helpers/iccore".into()),
     };
     let found = core.assets.iter().map(|root| root.join(ICCORE)).find(|p| tools::is_executable(p));
     match found {
@@ -125,12 +198,116 @@ fn iccore(core: &AppCore) -> HealthCheckItem {
     }
 }
 
+/// The service that carries every iPhone connection on Linux. macOS and iTunes bring their own.
+#[cfg(not(any(target_os = "macos", windows)))]
+fn usbmuxd() -> HealthCheckItem {
+    let package = "usbmuxd";
+    let check = Check {
+        id: "usbmuxd",
+        name: "iPhone USB service (usbmuxd)",
+        required: true,
+        install: Packages { apt: package, dnf: package, pacman: package, ..Default::default() }.install(),
+    };
+    let socket = Path::new("/var/run/usbmuxd");
+    let subtext = "Connects iPhones over USB";
+    match tools::find_binary("usbmuxd") {
+        _ if socket.exists() => check.result(true, "Running".into(), subtext, Some(socket)),
+        // The system starts it when an iPhone is plugged in.
+        Some(path) => check.result(true, path.display().to_string(), subtext, Some(&path)),
+        None => check.result(false, "Not installed".into(), subtext, None),
+    }
+}
+
+/// macOS decodes every photo format itself.
+#[cfg(not(target_os = "macos"))]
+fn photo_tools() -> HealthCheckItem {
+    let check = Check {
+        id: "photo_tools",
+        name: "Photo formats",
+        required: false,
+        install: Packages {
+            brew: "",
+            apt: "imagemagick libheif-examples",
+            dnf: "ImageMagick libheif-tools",
+            pacman: "imagemagick libheif",
+            winget: "ImageMagick.ImageMagick",
+        }
+        .install(),
+    };
+    let full = [tools::image_magick(), tools::heif_converter()].into_iter().flatten().next();
+    match (full, tools::find_binary("ffmpeg")) {
+        (Some(path), _) => check.result(
+            true,
+            path.display().to_string(),
+            "Thumbnails for HEIC and other formats",
+            Some(&path),
+        ),
+        (None, Some(path)) => {
+            let subtext =
+                "JPEG, PNG and WebP work. ImageMagick or libheif adds reliable HEIC and RAW thumbnails";
+            check.result(true, "FFmpeg only".into(), subtext, Some(&path))
+        }
+        (None, None) => check.result(false, "Not installed".into(), "Needed for photo thumbnails", None),
+    }
+}
+
+/// Extras an agent can use while editing. Nothing in Mosaic itself depends on them.
+async fn editing_tools() -> HealthCheckItem {
+    let filters = tools::stdout("ffmpeg", &["-hide_banner", "-filters"], TIMEOUT).await.unwrap_or_default();
+    let has_filter = |name: &str| filters.lines().any(|line| line.split_whitespace().nth(1) == Some(name));
+    let has = |name: &str| tools::find_binary(name).is_some();
+    // Every Mac and PC comes with fonts. A Linux server may have none.
+    let fonts = cfg!(any(target_os = "macos", windows)) || has("fc-list");
+    let known = [
+        ("Whisper", has("whisper-cli") || has("whisper")),
+        ("ImageMagick", tools::image_magick().is_some()),
+        ("SoX", has("sox")),
+        ("fonts", fonts),
+        ("FFmpeg drawtext", has_filter("drawtext")),
+        ("FFmpeg subtitles", has_filter("subtitles")),
+    ];
+    let list = |wanted: bool| {
+        let names = known.iter().filter(|(_, found)| *found == wanted).map(|(name, _)| *name);
+        names.collect::<Vec<_>>().join(", ")
+    };
+    let (found, missing) = (list(true), list(false));
+    let check = Check {
+        id: "editing_tools",
+        name: "Editing extras",
+        required: false,
+        install: Packages {
+            brew: "whisper-cpp imagemagick sox",
+            apt: "imagemagick sox fontconfig",
+            dnf: "ImageMagick sox fontconfig",
+            pacman: "imagemagick sox fontconfig",
+            winget: "ImageMagick.ImageMagick",
+        }
+        .install()
+        // A package cannot add filters to the ffmpeg that is already installed.
+        .filter(|_| missing.split(", ").any(|name| !name.starts_with("FFmpeg"))),
+    };
+    let subtext = if missing.is_empty() {
+        "Transcription, titles, captions and audio".to_string()
+    } else {
+        format!("Optional for captions, titles and audio. Missing: {missing}")
+    };
+    let detail = if found.is_empty() { "None found".to_string() } else { found };
+    check.result(missing.is_empty(), detail, &subtext, None)
+}
+
 async fn adb() -> HealthCheckItem {
     let check = Check {
         id: "adb",
         name: "Android Debug Bridge",
         required: false,
-        install: Some("brew install --cask android-platform-tools"),
+        install: Packages {
+            brew: "--cask android-platform-tools",
+            apt: "adb",
+            dnf: "android-tools",
+            pacman: "android-tools",
+            winget: "Google.PlatformTools",
+        }
+        .install(),
     };
     let Some(path) = tools::find_binary("adb") else {
         return check.result(false, "Not installed".into(), "Streams Android clips directly over USB", None);
@@ -146,9 +323,20 @@ fn libmtp() -> HealthCheckItem {
         id: "libmtp",
         name: "Android MTP fallback (libmtp)",
         required: false,
-        install: Some("brew install libmtp"),
+        install: Packages {
+            brew: "libmtp",
+            apt: "mtp-tools",
+            dnf: "libmtp-examples",
+            pacman: "libmtp",
+            winget: "",
+        }
+        .install(),
     };
-    let subtext = "Reads Android phones without USB debugging";
+    let subtext = if cfg!(windows) {
+        "Not available on Windows. Turn on USB debugging to read Android phones"
+    } else {
+        "Reads Android phones without USB debugging"
+    };
     match tools::find_binary("mtp-detect") {
         // Its only version output comes from scanning the bus, which would disturb a phone in use.
         Some(path) => check.result(true, path.display().to_string(), subtext, Some(&path)),
@@ -158,7 +346,8 @@ fn libmtp() -> HealthCheckItem {
 
 fn volumes(core: &AppCore) -> HealthCheckItem {
     let check = Check { id: "volumes", name: "External drives", required: true, install: None };
-    let path = Path::new("/Volumes");
+    let folder = platform::volumes_root();
+    let path = cfg!(target_os = "macos").then_some(folder.as_path());
     match core.devices.volumes.external_count() {
         Ok(count) => {
             let detail = match count {
@@ -166,14 +355,16 @@ fn volumes(core: &AppCore) -> HealthCheckItem {
                 1 => "1 drive connected".to_string(),
                 n => format!("{n} drives connected"),
             };
-            check.result(true, detail, "Opened read-only", Some(path))
+            check.result(true, detail, "Opened read-only", path)
         }
-        Err(error) => check.result(
-            false,
-            format!("/Volumes cannot be read: {error}"),
-            "Allow removable volumes in System Settings › Privacy & Security",
-            Some(path),
-        ),
+        Err(error) => {
+            let subtext = if cfg!(target_os = "macos") {
+                "Allow removable volumes in System Settings › Privacy & Security"
+            } else {
+                "Mosaic could not ask the system for connected drives"
+            };
+            check.result(false, format!("Drives cannot be read: {error}"), subtext, path)
+        }
     }
 }
 
@@ -198,36 +389,38 @@ fn bridge(core: &AppCore, latency: Option<f64>) -> HealthCheckItem {
     let check = Check { id: "bridge", name: "Local media bridge", required: true, install: None };
     let url = core.urls.bridge().map(|b| b.base_url.clone()).unwrap_or_default();
     match latency {
-        Some(ms) => check.result(true, format!("{url} · {ms} ms"), "Token-protected, this Mac only", None),
+        Some(ms) => {
+            check.result(true, format!("{url} · {ms} ms"), "Token-protected, this computer only", None)
+        }
         None => check.result(false, "Not responding".into(), "Restart Mosaic", None),
     }
 }
 
-/// `ps` reports resident memory in KB.
-fn rss_mb(ps_output: &str) -> Option<f64> {
-    let kb = ps_output.trim().parse::<f64>().ok().filter(|kb| *kb > 0.0)?;
-    Some((kb / 1024.0 * 10.0).round() / 10.0)
-}
-
-/// Memory of this process only. WebKit renders the window in separate processes.
-async fn process_memory_mb() -> f64 {
-    let pid = std::process::id().to_string();
-    let output = tools::stdout("ps", &["-o", "rss=", "-p", &pid], TIMEOUT).await;
-    output.as_deref().and_then(rss_mb).unwrap_or(FALLBACK_RSS_MB)
-}
-
 impl AppCore {
     pub async fn health_report(&self) -> HealthReport {
-        let (ffmpeg, pymobiledevice3, adb, latency, os, ram_mb) = tokio::join!(
+        let (ffmpeg, pymobiledevice3, adb, editing_tools, latency, (os_version, ram_mb)) = tokio::join!(
             ffmpeg(),
             pymobiledevice3(),
             adb(),
+            editing_tools(),
             bridge_latency(self),
-            tools::stdout("sw_vers", &["-productVersion"], TIMEOUT),
-            process_memory_mb(),
+            self.blocking(|_| (platform::os_version(), platform::process_rss_mb())),
         );
-        let checks =
-            vec![ffmpeg, pymobiledevice3, iccore(self), adb, libmtp(), volumes(self), bridge(self, latency)];
+        let checks = vec![
+            ffmpeg,
+            pymobiledevice3,
+            #[cfg(target_os = "macos")]
+            iccore(self),
+            #[cfg(not(any(target_os = "macos", windows)))]
+            usbmuxd(),
+            #[cfg(not(target_os = "macos"))]
+            photo_tools(),
+            adb,
+            libmtp(),
+            volumes(self),
+            editing_tools,
+            bridge(self, latency),
+        ];
         let count =
             |test: &dyn Fn(&HealthCheckItem) -> bool| checks.iter().filter(|c| test(c)).count() as u32;
         HealthReport {
@@ -238,7 +431,9 @@ impl AppCore {
             overall_total: checks.len() as u32,
             system_summary: SystemSummary {
                 arch: if cfg!(target_arch = "aarch64") { "arm64" } else { std::env::consts::ARCH }.into(),
-                os_version: format!("macOS {}", os.unwrap_or_default()).trim().to_string(),
+                os: platform::os_id().into(),
+                os_version,
+                mode: self.mode.into(),
                 ram_mb,
                 bridge_url: self.urls.bridge().map(|b| b.base_url.clone()).unwrap_or_default(),
                 bridge_latency_ms: latency.unwrap_or(0.0),
@@ -254,14 +449,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resident_memory_is_converted_to_mb() {
-        assert_eq!(rss_mb("  25190\n"), Some(24.6));
-        assert_eq!((rss_mb(""), rss_mb("0"), rss_mb("RSS")), (None, None, None));
+    fn hardware_encoders_are_named_per_system() {
+        let all = " V....D hevc_videotoolbox\n V....D h264_nvenc\n V....D h264_vaapi\n V....D hevc_amf\n";
+        let describe =
+            |os, encoders, device: &'static str| describe_encoders(os, encoders, |path| path == device);
+        assert_eq!(describe("macos", all, ""), "Hardware VideoToolbox HEVC available");
+        assert_eq!(describe("linux", all, "/dev/dri/renderD128"), "Hardware encoding with VAAPI available");
+        assert_eq!(describe("linux", all, ""), "Software encoding only", "built in, but no graphics card");
+        assert!(describe("windows", all, "").contains("NVENC, AMF"));
+        for os in ["macos", "linux", "windows"] {
+            assert_eq!(describe(os, "libx264", "/dev/nvidia0"), "Software encoding only");
+        }
     }
 
-    #[tokio::test]
-    async fn reports_this_process_and_not_the_whole_mac() {
-        let mb = process_memory_mb().await;
-        assert!(mb > 1.0 && mb < 4096.0, "{mb}");
+    #[test]
+    fn install_commands_fit_this_system() {
+        let command = Packages { brew: "x", apt: "x", dnf: "x", pacman: "x", winget: "x" }.install();
+        match platform::os_id() {
+            "macos" => assert_eq!(command.as_deref(), Some("brew install x")),
+            "windows" => assert_eq!(command.as_deref(), Some("winget install x")),
+            _ => assert!(command.map_or(true, |command| command.starts_with("sudo "))),
+        }
+        assert_eq!(Packages::default().install(), None);
+        let complete =
+            Packages { brew: "$ a b", apt: "$ a b", dnf: "$ a b", pacman: "$ a b", winget: "$ a b" };
+        assert!(complete.install().map_or(true, |command| command == "a b"));
+        let cli = include_str!("../../scripts/media-bridge").replace("\"\n    \"", "");
+        assert!(cli.contains(RPM_FUSION_FFMPEG), "media-bridge suggests another FFmpeg on Fedora");
     }
 }

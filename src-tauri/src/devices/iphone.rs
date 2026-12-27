@@ -99,7 +99,11 @@ impl IphoneLayer {
         if !self.polling.swap(true, Ordering::SeqCst) {
             let layer = self.clone();
             let update = tokio::spawn(async move {
-                let devices = layer.get("/devices", &[]).await.unwrap_or_default();
+                let mut devices: Vec<DeviceInfo> = layer.get("/devices", &[]).await.unwrap_or_default();
+                for device in &mut devices {
+                    // The helper is the same everywhere; ImageCaptureCore exists on macOS only.
+                    device.protocol = crate::platform::iphone_protocol().into();
+                }
                 *layer.latest.write().unwrap_or_else(|e| e.into_inner()) = devices;
                 layer.polling.store(false, Ordering::SeqCst);
             });

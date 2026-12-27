@@ -13,7 +13,7 @@ use crate::workspace;
 
 const CHUNK: usize = 1024 * 1024;
 
-/// Writes a stream to a new file on this Mac. Returns the size and SHA-256 of what was read.
+/// Writes a stream to a new file on this computer. Returns the size and SHA-256 of what was read.
 pub async fn spool(mut reader: Reader, dest: &Path) -> DeviceResult<(u64, String)> {
     let mut file = tokio::fs::File::create_new(dest).await?;
     let (mut hasher, mut size) = (Sha256::new(), 0u64);

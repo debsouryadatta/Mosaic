@@ -120,6 +120,7 @@ fn parse_adb_listing(output: &str) -> Vec<RawFile> {
             check_media_path(relative_path).ok()?;
             Some(RawFile {
                 relative_path: relative_path.to_string(),
+                text_source: false,
                 size,
                 created: None,
                 modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(modified)),
@@ -128,6 +129,48 @@ fn parse_adb_listing(output: &str) -> Vec<RawFile> {
         .collect()
 }
 
+/// Every USB device, without disturbing any of them.
+#[cfg(target_os = "macos")]
+async fn usb_devices() -> Vec<UsbDevice> {
+    let registry = tools::stdout("ioreg", &["-p", "IOUSB", "-l", "-w0"], Duration::from_secs(5)).await;
+    parse_usb_registry(&registry.unwrap_or_default())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+async fn usb_devices() -> Vec<UsbDevice> {
+    read_usb_sysfs(Path::new("/sys/bus/usb/devices"))
+}
+
+/// libmtp is not packaged for Windows. Phones are read over ADB there.
+#[cfg(windows)]
+async fn usb_devices() -> Vec<UsbDevice> {
+    Vec::new()
+}
+
+/// Linux describes every device in a folder of small text files. Hubs are left out.
+#[cfg(any(not(any(target_os = "macos", windows)), test))]
+fn read_usb_sysfs(root: &Path) -> Vec<UsbDevice> {
+    const HUB: &str = "09";
+    let mut found: Vec<_> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let read = |file: &str| {
+                let text = std::fs::read_to_string(entry.path().join(file)).ok()?;
+                Some(text.trim().to_string()).filter(|text| !text.is_empty())
+            };
+            let id = |file: &str| u16::from_str_radix(&read(file)?, 16).ok();
+            let (vendor, product) = (id("idVendor")?, id("idProduct")?);
+            let hub = read("bDeviceClass").as_deref() == Some(HUB);
+            (!hub).then(|| UsbDevice { vendor, product, serial: read("serial") })
+        })
+        .collect();
+    found.sort_by_key(|d| (d.vendor, d.product, d.serial.clone()));
+    found
+}
+
+#[cfg(any(target_os = "macos", test))]
 fn parse_usb_registry(output: &str) -> Vec<UsbDevice> {
     let mut found = Vec::new();
     for block in output.split("+-o ") {
@@ -218,7 +261,7 @@ fn parse_mtp_files(output: &str, folders: &HashMap<u32, String>) -> (Vec<RawFile
             continue;
         }
         ids.insert(relative_path.clone(), object.id);
-        files.push(RawFile { relative_path, size, created: None, modified: None });
+        files.push(RawFile { relative_path, text_source: false, size, created: None, modified: None });
     }
     (files, ids)
 }
@@ -313,8 +356,8 @@ impl AndroidLayer {
         if tools::find_binary("mtp-detect").is_none() {
             return Vec::new();
         }
-        let registry = tools::stdout("ioreg", &["-p", "IOUSB", "-l", "-w0"], Duration::from_secs(5)).await;
-        let candidates: Vec<_> = parse_usb_registry(&registry.unwrap_or_default())
+        let candidates: Vec<_> = usb_devices()
+            .await
             .into_iter()
             .filter(|usb| usb.vendor != APPLE_VENDOR)
             .filter(|usb| !adb.iter().any(|a| Some(&a.serial) == usb.serial.as_ref()))
@@ -413,7 +456,7 @@ impl AndroidLayer {
         Ok(parse_mtp_files(&files, &parse_mtp_folders(&folders)))
     }
 
-    /// Copies one object from the phone to a file on this Mac.
+    /// Copies one object from the phone to a file on this computer.
     pub async fn mtp_download(&self, device_id: &str, relative_path: &str, dest: &Path) -> DeviceResult<()> {
         self.file(device_id, relative_path).await?;
         let object = lock(&self.catalogs)
@@ -573,7 +616,8 @@ mod tests {
     }
 
     /// Runs the real phone-side commands through a stand-in `adb` that maps `/sdcard` to a
-    /// temporary folder and translates GNU-style `stat` for macOS.
+    /// temporary folder and, on macOS, translates GNU-style `stat`.
+    #[cfg(unix)]
     #[tokio::test]
     async fn lists_and_streams_ranges_over_adb() {
         use std::os::unix::fs::PermissionsExt;
@@ -590,9 +634,14 @@ mod tests {
         let script = format!(
             "#!/bin/sh\nif [ \"$1\" = devices ]; then printf 'List of devices attached\\nS1 device model:Pixel_8\\n'; exit; fi\n\
              [ \"$1 $2 $3\" = '-s S1 exec-out' ] || exit 1\n\
-             script=$(printf '%s' \"$4\" | sed -e \"s#'/sdcard#'{0}#g\" -e \"s#stat -c '%s|%Y|%n'#stat -f '%z|%m|%N'#\")\n\
+             script=$(printf '%s' \"$4\" | sed -e \"s#'/sdcard#'{0}#g\" {1})\n\
              if [ \"${{4#find}}\" != \"$4\" ]; then sh -c \"$script\" | sed 's#{0}#/sdcard#'; else exec sh -c \"$script\"; fi\n",
-            sdcard.display()
+            sdcard.display(),
+            if cfg!(target_os = "macos") {
+                "-e \"s#stat -c '%s|%Y|%n'#stat -f '%z|%m|%N'#\""
+            } else {
+                ""
+            }
         );
         std::fs::write(&adb, script).unwrap();
         std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -624,6 +673,30 @@ mod tests {
         reader.read_to_end(&mut copy).await.unwrap();
         assert!(copy == bytes && size == total as u64);
         assert_eq!(layer.file("adb:S1", "DCIM/Camera/other.mp4").await.unwrap_err().status, 404);
+    }
+
+    #[test]
+    fn reads_usb_devices_from_sysfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = |folder: &str, files: &[(&str, &str)]| {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            for (name, text) in files {
+                std::fs::write(folder.join(name), text).unwrap();
+            }
+        };
+        device("usb1", &[("idVendor", "1d6b\n"), ("idProduct", "0002\n"), ("bDeviceClass", "09\n")]);
+        device("1-2", &[("idVendor", "18d1\n"), ("idProduct", "4ee1\n"), ("serial", "3A1\n")]);
+        device("1-3", &[("idVendor", "04e8\n"), ("idProduct", "6860\n"), ("bDeviceClass", "00\n")]);
+        device("1-2:1.0", &[("bInterfaceClass", "06\n")]);
+        assert_eq!(
+            read_usb_sysfs(dir.path()),
+            [
+                UsbDevice { vendor: 0x04e8, product: 0x6860, serial: None },
+                UsbDevice { vendor: 0x18d1, product: 0x4ee1, serial: Some("3A1".into()) },
+            ]
+        );
+        assert_eq!(read_usb_sysfs(&dir.path().join("missing")), []);
     }
 
     #[test]

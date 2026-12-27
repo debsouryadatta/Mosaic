@@ -1,11 +1,10 @@
-//! What Mosaic keeps on this Mac, and the only code that deletes any of it.
+//! What Mosaic keeps on this computer, and the only code that deletes any of it.
 //!
 //! Every deletion starts from a bucket folder in `<workspace>/.mosaic/`. Connected devices
 //! are not reachable from here: workspaces cannot live on them, and symlinks are unlinked
 //! rather than followed.
 
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::json;
@@ -14,6 +13,7 @@ use walkdir::WalkDir;
 use crate::models::{
     now_iso, system_time_iso, OutputFile, StorageBucketSummary, StorageEntry, StorageInventory,
 };
+use crate::platform;
 use crate::state::AppCore;
 use crate::urls::Urls;
 use crate::workspace;
@@ -37,7 +37,7 @@ fn bucket_folder(bucket: &str) -> io::Result<&'static str> {
 
 /// The bucket directory. It and `.mosaic` must be real folders: a symlink could point at a device.
 fn bucket_dir(workspace: &Path, bucket: &str) -> io::Result<PathBuf> {
-    let data = workspace::data_dir(&workspace.canonicalize()?);
+    let data = workspace::data_dir(&platform::canonicalize(workspace)?);
     let dir = data.join(bucket_folder(bucket)?);
     for folder in [&data, &dir] {
         if !folder.symlink_metadata()?.is_dir() {
@@ -67,7 +67,7 @@ pub fn resolve_entry(workspace: &Path, bucket: &str, relative_path: &str) -> io:
         return Err(invalid("That path is outside the storage folder."));
     }
     let path = dir.join(relative);
-    let real = path.canonicalize()?;
+    let real = platform::canonicalize(&path)?;
     if real == dir || !real.starts_with(&dir) {
         return Err(invalid("That path is outside the storage folder."));
     }
@@ -75,12 +75,11 @@ pub fn resolve_entry(workspace: &Path, bucket: &str, relative_path: &str) -> io:
 }
 
 /// Deletes one file, link or folder tree, staying on the filesystem of its bucket.
-fn remove(path: &Path, device: u64) -> io::Result<()> {
-    let meta = path.symlink_metadata()?;
-    if !meta.is_dir() {
-        return std::fs::remove_file(path);
+fn remove(path: &Path, bucket: &Path) -> io::Result<()> {
+    if !path.symlink_metadata()?.is_dir() {
+        return platform::remove_file_or_link(path);
     }
-    if meta.dev() != device {
+    if !platform::same_filesystem(path, bucket)? {
         return Err(invalid("Another volume is mounted here, so Mosaic will not touch it."));
     }
     std::fs::remove_dir_all(path)
@@ -91,10 +90,9 @@ pub fn clear_bucket(workspace: &Path, bucket: &str) -> io::Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         other => other?,
     };
-    let device = dir.metadata()?.dev();
     let mut first_error = None;
     for entry in std::fs::read_dir(&dir)? {
-        match remove(&entry?.path(), device) {
+        match remove(&entry?.path(), &dir) {
             // Already gone, e.g. an agent cleaned up at the same moment.
             Err(e) if e.kind() != ErrorKind::NotFound => {
                 first_error.get_or_insert(e);
@@ -107,8 +105,7 @@ pub fn clear_bucket(workspace: &Path, bucket: &str) -> io::Result<()> {
 
 pub fn delete_entry(workspace: &Path, bucket: &str, relative_path: &str) -> io::Result<()> {
     let path = resolve_entry(workspace, bucket, relative_path)?;
-    let device = bucket_dir(workspace, bucket)?.metadata()?.dev();
-    remove(&path, device)
+    remove(&path, &bucket_dir(workspace, bucket)?)
 }
 
 /// `(bytes, files)` below a path, without following symlinks.
@@ -181,7 +178,7 @@ fn find_outputs(workspace: &Path, urls: &Urls) -> Vec<OutputFile> {
         .flatten()
         .filter(|entry| entry.file_type().is_file())
         .filter_map(|entry| {
-            let relative = entry.path().strip_prefix(&dir).ok()?.to_str()?.to_string();
+            let relative = platform::slashed(entry.path().strip_prefix(&dir).ok()?)?;
             if !VIDEO_EXTENSIONS.contains(&crate::devices::extension(&relative).as_str()) {
                 return None;
             }
@@ -237,7 +234,12 @@ impl AppCore {
             let (temp_cache, selected_media, outputs) =
                 (bucket("temp_cache"), bucket("selected_media"), bucket("output"));
             let state_files_bytes = workspace.iter().flat_map(|ws| {
-                [workspace::manifest_path(ws), workspace::selection_path(ws), workspace::status_path(ws)]
+                [
+                    workspace::manifest_path(ws),
+                    workspace::selection_path(ws),
+                    workspace::status_path(ws),
+                    workspace::settings_path(ws),
+                ]
             });
             let state_files_bytes =
                 state_files_bytes.filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum();
@@ -371,7 +373,7 @@ fn sync_state_files(workspace: &Path, folder: &str, removed: Option<&str>, empti
         _ => Ok(()),
     };
     if let Err(error) = result {
-        eprintln!("mosaic: could not update workspace state after cleanup: {error}");
+        log!("could not update workspace state after cleanup: {error}");
     }
 }
 
@@ -379,6 +381,7 @@ fn sync_state_files(workspace: &Path, folder: &str, removed: Option<&str>, empti
 mod tests {
     use super::*;
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     /// A workspace and its `.mosaic` folder.
@@ -392,6 +395,7 @@ mod tests {
         (dir, root, data)
     }
 
+    #[cfg(unix)]
     #[test]
     fn traversal_and_symlink_escapes_are_refused() {
         let (dir, ws, data) = workspace();
@@ -429,6 +433,7 @@ mod tests {
         assert!(!data.join("temp_cache/frames").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn clearing_unlinks_symlinks_without_following_them() {
         let (dir, ws, data) = workspace();
@@ -444,6 +449,7 @@ mod tests {
         assert!(outside.join("IMG_1.MOV").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_bucket_that_is_a_symlink_is_never_cleared() {
         let (dir, ws, data) = workspace();
@@ -459,6 +465,7 @@ mod tests {
         assert!(outside.join("IMG_1.MOV").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_data_folder_that_is_a_symlink_is_never_cleared() {
         let (dir, ws, data) = workspace();

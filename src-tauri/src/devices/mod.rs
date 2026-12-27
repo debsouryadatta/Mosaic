@@ -2,9 +2,10 @@
 //!
 //! Nothing in this directory can create, change or remove a file. Layers hand out byte
 //! streams and listings; the only code that writes (approved copies, the MTP preview clip,
-//! thumbnails) lives outside `devices/` and only ever targets this Mac.
+//! thumbnails) lives outside `devices/` and only ever targets this computer.
 
 pub mod android;
+pub mod drives;
 pub mod iphone;
 pub mod volume;
 
@@ -63,7 +64,7 @@ impl From<std::io::Error> for DeviceError {
         use std::io::ErrorKind::*;
         match error.kind() {
             NotFound => Self::not_found(),
-            PermissionDenied => Self::new(403, "macOS denied access to that file."),
+            PermissionDenied => Self::new(403, "The system denied access to that file."),
             InvalidData => Self::new(422, error.to_string()),
             TimedOut => Self::new(504, error.to_string()),
             _ => Self::new(500, error.to_string()),
@@ -178,6 +179,8 @@ pub fn check_media_path(path: &str) -> DeviceResult<(&'static str, &'static str)
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawFile {
     pub relative_path: String,
+    /// A local .ts file may be TypeScript instead of an MPEG transport stream.
+    pub text_source: bool,
     pub size: u64,
     pub created: Option<SystemTime>,
     pub modified: Option<SystemTime>,
@@ -194,7 +197,7 @@ impl RawFile {
 
     fn into_item(self, device_id: &str) -> MediaItem {
         let ext = extension(&self.relative_path);
-        let (kind, mime) = media_type(&ext);
+        let (kind, mime) = if self.text_source { ("other", "text/plain") } else { media_type(&ext) };
         MediaItem {
             id: media_id(device_id, &self.relative_path),
             device_id: device_id.to_string(),
@@ -512,7 +515,7 @@ impl DeviceManager {
             }
             return Ok(self.thumbs.video(&self.urls.stream(device_id, relative_path)).await?);
         }
-        // sips needs a real file, so the photo passes through a scratch file on this Mac.
+        // Photo tools need a real file, so the photo passes through a scratch file on this computer.
         let scratch = self.thumbs.scratch(&extension(relative_path))?;
         if AndroidLayer::is_mtp(device_id) {
             self.android.mtp_download(device_id, relative_path, scratch.path()).await?;
@@ -536,6 +539,7 @@ mod tests {
             include_str!("volume.rs"),
             include_str!("iphone.rs"),
             include_str!("android.rs"),
+            include_str!("drives.rs"),
         ];
         // Split so this list does not match itself.
         let forbidden = [
@@ -564,6 +568,38 @@ mod tests {
             ("mtp-", "connect"),
             ("mtp-", "empty"),
             ("mtp-", "album"),
+            // Helpers of this app that write.
+            ("symlink_or_", "copy"),
+            ("set_mode_", "if_unix"),
+            ("atomic_", "write"),
+            ("write_", "json"),
+            ("fs::", "symlink"),
+            ("fs::", "hard_link"),
+            // Linux
+            ("libc::", "unlink"),
+            ("libc::", "rename"),
+            ("libc::", "open"),
+            ("libc::", "mount"),
+            ("libc::", "umount"),
+            ("mk", "fs"),
+            ("ud", "isksctl"),
+            // Windows
+            ("Delete", "File"),
+            ("Remove", "Directory"),
+            ("Create", "Directory"),
+            ("Move", "File"),
+            ("Copy", "File"),
+            ("Replace", "File"),
+            ("Write", "File"),
+            ("SetFile", "Attributes"),
+            ("SetEndOf", "File"),
+            ("SetVolume", "Label"),
+            ("DeleteVolume", "MountPoint"),
+            ("Format", "Ex"),
+            ("GENERIC_", "WRITE"),
+            ("GENERIC_", "ALL"),
+            ("Remove-", "Item"),
+            ("Set-", "Content"),
         ];
         for source in sources {
             // Test fixtures may write to temporary folders; shipped code may not.
@@ -573,6 +609,17 @@ mod tests {
                 assert!(!source.contains(&needle), "devices/ must stay read-only, found `{needle}`");
             }
         }
+    }
+
+    /// Windows drives are opened once, to ask how they are attached, and without any rights.
+    #[test]
+    fn raw_drives_are_only_queried() {
+        let source = include_str!("drives.rs").split("#[cfg(test)]").next().unwrap();
+        let calls: Vec<_> = source.lines().filter(|line| line.contains("= CreateFileW(")).collect();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("CreateFileW(name.as_ptr(), 0, "), "no access rights: {}", calls[0]);
+        assert_eq!(source.matches("IOCTL_").count(), 2, "one definition and one use");
+        assert!(source.contains("IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400"));
     }
 
     #[test]

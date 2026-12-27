@@ -5,6 +5,12 @@ description = "Mosaic — read-only USB media library and agent curation workspa
 edition = "2021"
 rust-version = "1.80"
 publish = false
+default-run = "mosaic"
+
+[features]
+default = ["desktop"]
+# The window. Without it only `mosaic-headless` is built, which needs no GTK or WebKit.
+desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-plugin-opener", "dep:tauri-build"]
 
 [lib]
 name = "mosaic_lib"
@@ -13,14 +19,19 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [[bin]]
 name = "mosaic"
 path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "mosaic-headless"
+path = "src/bin/mosaic-headless.rs"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "2", features = [], optional = true }
 
 [dependencies]
-tauri = { version = "2", features = [] }
-tauri-plugin-dialog = "2"
-tauri-plugin-opener = "2"
+tauri = { version = "2", features = [], optional = true }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-opener = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -37,6 +48,8 @@ chrono = { version = "0.4", features = ["serde"] }
 walkdir = "2"
 urlencoding = "2"
 dirs = "6"
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [dev-dependencies]

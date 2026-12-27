@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::time::Duration;
 
@@ -14,7 +14,9 @@ use crate::daemon::HelperDaemon;
 use crate::devices::iphone::IphoneLayer;
 use crate::devices::volume::VolumeLayer;
 use crate::devices::DeviceManager;
+use crate::instance::InstanceGuard;
 use crate::models::{AppSettings, WorkspaceSummary};
+use crate::platform;
 use crate::thumbs::Thumbnailer;
 use crate::urls::Urls;
 use crate::workspace::{self, WorkspaceWatcher};
@@ -22,6 +24,10 @@ use crate::workspace::{self, WorkspaceWatcher};
 const DEVICE_POLL: Duration = Duration::from_secs(3);
 const PREVIEW_IDLE: Duration = Duration::from_secs(300);
 const MB: u64 = 1024 * 1024;
+/// How long quitting waits for responses that are still being sent.
+const SERVER_GRACE: Duration = Duration::from_millis(500);
+/// Names Mosaic's folders for settings and cache. Same as `identifier` in `tauri.conf.json`.
+const IDENTIFIER: &str = "com.mosaic.desktop";
 
 pub type Emitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -41,6 +47,43 @@ pub struct Paths {
     pub assets: Vec<PathBuf>,
 }
 
+impl Paths {
+    /// Where the desktop app and headless mode both keep their files.
+    pub fn standard(assets: Vec<PathBuf>) -> io::Result<Self> {
+        let missing = |what| io::Error::other(format!("The system did not report a {what} folder"));
+        Ok(Self {
+            config_file: dirs::config_dir()
+                .ok_or_else(|| missing("settings"))?
+                .join(IDENTIFIER)
+                .join("config.json"),
+            cache_dir: dirs::cache_dir().ok_or_else(|| missing("cache"))?.join(IDENTIFIER),
+            volumes_root: platform::volumes_root(),
+            assets,
+        })
+    }
+
+    pub fn config_dir(&self) -> &Path {
+        self.config_file.parent().unwrap_or(Path::new("."))
+    }
+}
+
+/// Folders that may hold `scripts/`, `templates/` and `helpers/`: the repository while
+/// developing, the installed app once packaged. `bundle` is where Tauri keeps its resources.
+pub fn asset_roots(bundle: Option<PathBuf>) -> Vec<PathBuf> {
+    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).parent().map(Path::to_path_buf);
+    let program = std::env::current_exe().and_then(|path| path.canonicalize()).ok();
+    let program = program.as_deref().and_then(Path::parent);
+    let installed = ["../Resources", "../lib/Mosaic", "../lib/mosaic", "."];
+    let installed = installed.iter().filter_map(|folder| Some(program?.join(folder)));
+    let mut packaged: Vec<_> = bundle.into_iter().chain(installed).collect();
+    packaged.retain(|root| root.join("scripts").is_dir());
+    if cfg!(debug_assertions) {
+        repository.into_iter().chain(packaged).collect()
+    } else {
+        packaged.into_iter().chain(repository).collect()
+    }
+}
+
 pub struct AppCore {
     me: Weak<AppCore>,
     pub urls: Arc<Urls>,
@@ -48,6 +91,16 @@ pub struct AppCore {
     pub assets: Vec<PathBuf>,
     pub pulling: tokio::sync::Mutex<()>,
     pub switching: tokio::sync::Mutex<()>,
+    /// Keeps the settings here and in the workspace in step.
+    pub saving_settings: tokio::sync::Mutex<()>,
+    /// `desktop` or `headless`.
+    pub mode: &'static str,
+    /// Set off by `POST /api/shutdown` in headless mode.
+    pub stop_requested: Arc<tokio::sync::Notify>,
+    /// Turns true once, to stop the media server.
+    pub closing: tokio::sync::watch::Sender<bool>,
+    pub server: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    instance: Mutex<Option<InstanceGuard>>,
     config_file: PathBuf,
     config: Mutex<Config>,
     workspace: RwLock<Option<PathBuf>>,
@@ -61,6 +114,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether the saved default can not be a workspace on this computer: it was removed together with
+/// an earlier layout, comes from another system, or is on a device.
+fn is_unusable_default(dir: &str) -> bool {
+    if workspace::checked_location(dir).is_err() {
+        return true;
+    }
+    let foreign = if cfg!(target_os = "macos") { "/home/" } else { "/Users/" };
+    !Path::new(dir).is_dir() && (dir.ends_with("/Mosaic/workspace") || dir.starts_with(foreign))
+}
+
 fn sanitize(mut settings: AppSettings) -> AppSettings {
     let defaults = AppSettings::default();
     settings.thumbnail_cache_cap_mb = settings.thumbnail_cache_cap_mb.clamp(50, 500);
@@ -70,19 +133,20 @@ fn sanitize(mut settings: AppSettings) -> AppSettings {
     if !["dark-pure", "dark-carbon", "light-pure", "light-paper"].contains(&settings.theme.as_str()) {
         settings.theme = defaults.theme;
     }
-    if settings.default_workspace_dir.trim().is_empty() {
-        settings.default_workspace_dir = defaults.default_workspace_dir;
+    settings.default_workspace_dir = settings.default_workspace_dir.trim().to_string();
+    if is_unusable_default(&settings.default_workspace_dir) {
+        settings.default_workspace_dir = workspace::default_workspace_dir();
     }
     settings
 }
 
 impl AppCore {
-    pub fn new(paths: Paths, emitter: Emitter) -> io::Result<Arc<Self>> {
+    pub fn new(paths: Paths, mode: &'static str, emitter: Emitter) -> io::Result<Arc<Self>> {
         let mut config: Config = match workspace::read_json(&paths.config_file) {
             Ok(config) => config.unwrap_or_default(),
             Err(error) => {
                 // Keep the unreadable file for the user instead of silently replacing it.
-                eprintln!("mosaic: starting with default settings: {error}");
+                log!("starting with default settings: {error}");
                 let _ = std::fs::rename(&paths.config_file, paths.config_file.with_extension("json.bak"));
                 Config::default()
             }
@@ -124,6 +188,12 @@ impl AppCore {
                 assets: paths.assets,
                 pulling: tokio::sync::Mutex::default(),
                 switching: tokio::sync::Mutex::default(),
+                saving_settings: tokio::sync::Mutex::default(),
+                mode,
+                stop_requested: Arc::default(),
+                closing: tokio::sync::watch::Sender::new(false),
+                server: Mutex::default(),
+                instance: Mutex::default(),
                 config_file: paths.config_file,
                 config: Mutex::new(config),
                 workspace: RwLock::default(),
@@ -185,20 +255,39 @@ impl AppCore {
             .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| workspace::write_json(&self.config_file, &*config, 0o600));
         if let Err(error) = saved {
-            eprintln!("mosaic: could not save settings: {error}");
+            log!("could not save settings: {error}");
         }
     }
 
-    pub async fn update_settings(&self, settings: AppSettings) -> AppSettings {
+    /// Puts settings into effect and saves them. The caller holds `saving_settings`.
+    pub fn apply_settings(&self, settings: AppSettings) -> AppSettings {
         let settings = sanitize(settings);
-        let applied = settings.clone();
-        self.blocking(move |core| {
-            core.devices.cache.set_cap(applied.thumbnail_cache_cap_mb * MB);
-            core.update_config(|config| config.settings = applied);
-        })
-        .await;
-        self.publish_storage().await;
+        self.devices.cache.set_cap(settings.thumbnail_cache_cap_mb * MB);
+        self.update_config(|config| config.settings = settings.clone());
         settings
+    }
+
+    // ---------- Single instance ----------
+
+    /// Keeps the lock until [`Self::shutdown`].
+    pub fn hold_instance(&self, guard: InstanceGuard) {
+        *lock(&self.instance) = Some(guard);
+    }
+
+    /// Tells a second Mosaic where this one can be reached.
+    pub fn describe_instance(&self) {
+        let workspace = self.workspace().map(|root| root.to_string_lossy().into_owned());
+        let bridge = self.urls.bridge();
+        let mut instance = lock(&self.instance);
+        let Some(instance) = instance.as_mut() else { return };
+        let updated = instance.update(|info| {
+            info.workspace = workspace;
+            info.base_url = bridge.map(|b| b.base_url.clone());
+            info.port = bridge.map(|b| b.port);
+        });
+        if let Err(error) = updated {
+            log!("could not update instance.json: {error}");
+        }
     }
 
     // ---------- Workspace ----------
@@ -236,7 +325,17 @@ impl AppCore {
         }
     }
 
-    /// Stops the helper and, when the user asked for it, empties `.mosaic/temp_cache/`.
+    async fn stop_server(&self) {
+        let _ = self.closing.send(true);
+        let Some(mut server) = lock(&self.server).take() else { return };
+        // A paused player keeps its request open for as long as it likes.
+        if tokio::time::timeout(SERVER_GRACE, &mut server).await.is_err() {
+            server.abort();
+        }
+    }
+
+    /// Stops the server and the helper, empties `.mosaic/temp_cache/` when the user asked for it,
+    /// and lets the next Mosaic start.
     pub async fn shutdown(&self) {
         let workspace = self.workspace();
         // Without the watcher our own last writes no longer trigger any work.
@@ -244,14 +343,15 @@ impl AppCore {
         let clean = async {
             if workspace.is_some() && self.settings().auto_clear_temp_on_quit {
                 if let Err(error) = self.clear_storage("temp_cache").await {
-                    eprintln!("mosaic: could not clear temporary files on quit: {error}");
+                    log!("could not clear temporary files on quit: {error}");
                 }
             }
         };
-        tokio::join!(self.devices.iphone.shutdown(), clean);
+        tokio::join!(self.devices.iphone.shutdown(), clean, self.stop_server());
         if let (Some(root), Some(bridge)) = (workspace, self.urls.bridge()) {
             workspace::remove_bridge_file(&root, bridge);
         }
+        lock(&self.instance).take();
     }
 }
 
@@ -268,6 +368,34 @@ mod tests {
             default_workspace_dir: " ".into(),
             ..Default::default()
         });
-        assert_eq!(settings, AppSettings { thumbnail_cache_cap_mb: 500, ..Default::default() });
+        let default_workspace_dir = workspace::default_workspace_dir();
+        assert!(!default_workspace_dir.is_empty());
+        let expected =
+            AppSettings { thumbnail_cache_cap_mb: 500, default_workspace_dir, ..Default::default() };
+        assert_eq!(settings, expected);
+    }
+
+    #[test]
+    fn an_unusable_default_workspace_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let cleaned = |path: &str| {
+            let settings = AppSettings { default_workspace_dir: path.into(), ..Default::default() };
+            sanitize(settings).default_workspace_dir
+        };
+        let foreign = if cfg!(target_os = "macos") { "/home/me/Videos" } else { "/Users/me/Movies" };
+        for bad in ["", "relative", "/nowhere/Mosaic/workspace", "/tmp/DCIM/ws", foreign] {
+            assert_eq!(cleaned(bad), workspace::default_workspace_dir(), "{bad:?}");
+        }
+        let planned = dir.path().join("made later").to_string_lossy().into_owned();
+        assert_eq!(cleaned(&planned), planned);
+        let old = dir.path().join("Mosaic/workspace");
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(cleaned(old.to_str().unwrap()), old.to_str().unwrap(), "still in use");
+    }
+
+    #[test]
+    fn folders_match_the_desktop_bundle() {
+        let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        assert_eq!(config["identifier"], IDENTIFIER);
     }
 }

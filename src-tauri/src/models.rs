@@ -175,6 +175,8 @@ impl Default for SelectionFile {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CoverageItem {
+    pub device_id: Option<String>,
+    pub relative_path: Option<String>,
     #[serde(deserialize_with = "null_default")]
     pub filename: String,
     pub duration_sec: Option<f64>,
@@ -310,7 +312,13 @@ pub struct OutputFile {
 #[serde(rename_all = "camelCase")]
 pub struct SystemSummary {
     pub arch: String,
+    /// `macos`, `linux` or `windows`.
+    #[serde(default)]
+    pub os: String,
     pub os_version: String,
+    /// `desktop` or `headless`.
+    #[serde(default)]
+    pub mode: String,
     /// Resident memory of the Mosaic process, in MB.
     pub ram_mb: f64,
     pub bridge_url: String,
@@ -355,7 +363,11 @@ pub struct AppSettings {
     pub auto_clear_temp_after_render: bool,
     pub auto_clear_temp_on_quit: bool,
     pub temp_warning_gb: f64,
+    /// Empty until `state.rs` fills in the folder that suits this computer.
     pub default_workspace_dir: String,
+    /// Agent proposals are approved as they are written. The open workspace carries a copy in
+    /// `.mosaic/settings.json` for `media-bridge`.
+    pub auto_approve: bool,
 }
 
 impl Default for AppSettings {
@@ -368,7 +380,8 @@ impl Default for AppSettings {
             auto_clear_temp_after_render: true,
             auto_clear_temp_on_quit: true,
             temp_warning_gb: 2.0,
-            default_workspace_dir: "/Users/debsouryadatta/Desktop/neel/Coding/3.0/Mosaic/workspace".into(),
+            default_workspace_dir: String::new(),
+            auto_approve: true,
         }
     }
 }
@@ -436,6 +449,15 @@ mod tests {
         assert_eq!(selection.version, 1);
         assert!(selection.items[0].is_approved());
         assert!(selection.items[0].highlights.is_empty());
+    }
+
+    #[test]
+    fn auto_approve_is_on_unless_it_was_turned_off() {
+        let read = |value| serde_json::from_value::<AppSettings>(value).unwrap();
+        assert!(AppSettings::default().auto_approve);
+        assert!(read(json!({ "theme": "dark-carbon" })).auto_approve, "saved by an earlier version");
+        assert!(!read(json!({ "autoApprove": false })).auto_approve);
+        assert_eq!(serde_json::to_value(AppSettings::default()).unwrap()["autoApprove"], true);
     }
 
     #[test]
