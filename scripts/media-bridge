@@ -2,41 +2,56 @@
 """media-bridge: JSON command line for AI agents working in a Mosaic workspace.
 
 Reads files from phones, cameras and drives READ-ONLY, and writes only inside
-<workspace>/.mosaic/: temp_cache/, selected_media/, selection.json and status.json. Every command prints
+<workspace>/.mosaic/: temp_cache/, selected_media/, selection.json, status.json and settings.json.
+Changing the setting while Mosaic is closed also updates Mosaic's own config.json. Every command prints
 one JSON document to stdout; failures print {"ok": false, "error", "message"} and exit non-zero.
 
 It talks to the running Mosaic app when there is one (--url, MOSAIC_BRIDGE_URL, or
-<workspace>/.mosaic/bridge.json) and otherwise reads devices directly. Standard library only.
+<workspace>/.mosaic/bridge.json) and otherwise reads devices directly. Runs on macOS, Linux and Windows with
+the standard library only; Pillow is used for photos when it is installed.
 """
 
 from __future__ import annotations
 
 import argparse
 import atexit
-import fcntl
+import codecs
+import errno
 import hashlib
+import http.client
+import importlib.metadata
+import importlib.util
 import json
 import math
 import os
+import platform
 import plistlib
 import re
 import secrets
 import shlex
 import shutil
+import signal
+import site
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
-HELPER_PYTHON_FALLBACK = os.path.expanduser("~/.local/share/uv/tools/pymobiledevice3/bin/python")
-ADB_FALLBACK = os.path.expanduser("~/Library/Android/sdk/platform-tools/adb")
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 
 # The same table as `media_type` in src-tauri/src/devices/mod.rs and in iphone_afc_helper.py.
 VIDEO_MIME = {
@@ -114,6 +129,8 @@ SKIPPED_FOLDERS = ("$RECYCLE.BIN", "System Volume Information", "Backups.backupd
 USER_STATUSES = ("approved", "added_by_user", "removed_by_user")  # Only the user, in Mosaic, sets these.
 PULLABLE = ("approved", "added_by_user")
 
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+
 COPY_CHUNK = 1024 * 1024
 PHOTO_HEADER_BYTES = 512 * 1024
 MIN_COVERAGE_FPS = 0.2  # One frame per 5s; anything sparser cannot honestly count as "scanned".
@@ -132,7 +149,8 @@ def note(message):
 
 
 def redact(text):
-    return re.sub(r"token=[^&\s'\"]+", "token=***", text)
+    text = re.sub(r"token=[^&\s'\"]+", "token=***", text)
+    return re.sub(r'("token"\s*:\s*")[^"]*', r"\1***", text)
 
 
 def now_iso():
@@ -173,6 +191,18 @@ def clean_relative_path(path):
     return "/".join(parts)
 
 
+def is_text_source(path):
+    """Match the volume scanner. A .ts file can be TypeScript or a transport stream."""
+    try:
+        with open(path, "rb") as source:
+            prefix = source.read(512)
+        # The sample may end halfway through a UTF-8 character.
+        codecs.getincrementaldecoder("utf-8")().decode(prefix)
+        return not any(b < 32 and b not in b"\t\n\x0c\r" for b in prefix)
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
 def media_item(device_id, path, size, created, modified):
     ext = extension(path)
     return {
@@ -209,25 +239,335 @@ def folder_tree(items, root_name):
     return root["children"] if root["children"] else [root]
 
 
+# ---- Shared with the other script: tools and photos --------------------------------------------------
+# media-bridge and iphone_afc_helper.py each run on their own, so both contain this block.
+# test_bridge.py fails when the two copies differ.
+
+HEIF_PHOTOS = ("heic", "heif")
+RAW_PHOTOS = ("dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raw")
+# Naming the format stops ImageMagick from guessing it, which could run a script format hidden in a photo.
+MAGICK_FORMATS = {
+    "jpg": "jpeg", "jpeg": "jpeg", "heic": "heic", "heif": "heic", "png": "png", "webp": "webp", "gif": "gif",
+    "bmp": "bmp", "tif": "tiff", "tiff": "tiff", "avif": "avif", "dng": "dng", "cr2": "cr2", "cr3": "cr3",
+    "nef": "nef", "arw": "arw", "orf": "orf", "rw2": "rw2",
+}  # fmt: skip
+EXIF_FILTERS = {
+    2: "hflip,", 3: "hflip,vflip,", 4: "vflip,", 5: "transpose=0,", 6: "transpose=1,", 7: "transpose=3,",
+    8: "transpose=2,",
+}  # fmt: skip
+
+
+def os_id() -> str:
+    return "macos" if sys.platform == "darwin" else "windows" if os.name == "nt" else "linux"
+
+
+def tool_dirs() -> list[str]:
+    """Where tools are installed when PATH is short, as it is for apps started from a desktop."""
+    home, system = os.path.expanduser("~"), os_id()
+    if system == "windows":
+        local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        programs = os.environ.get("ProgramFiles") or "C:\\Program Files"
+        found = [
+            os.path.join(home, ".local", "bin"),
+            os.path.join(home, "scoop", "shims"),
+            os.path.join(local, "Android", "Sdk", "platform-tools"),
+            os.path.join(local, "Microsoft", "WinGet", "Links"),
+            os.path.join(os.environ.get("ProgramData") or "C:\\ProgramData", "chocolatey", "bin"),
+            os.path.join(programs, "ffmpeg", "bin"),
+        ]
+        if os.path.isdir(programs):  # ImageMagick installs into a folder named after its version.
+            found += [os.path.join(programs, name) for name in os.listdir(programs) if name.startswith("ImageMagick")]
+    elif system == "macos":
+        found = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", f"{home}/.local/bin"]
+        found += [f"{home}/Library/Android/sdk/platform-tools"]
+        found += ["/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin"]  # Never linked into bin.
+    else:
+        found = ["/usr/local/bin", "/usr/bin", "/usr/sbin", "/snap/bin", f"{home}/.local/bin"]
+        found += [f"{home}/Android/Sdk/platform-tools"]
+    sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+    return [*found, os.path.join(sdk, "platform-tools")] if sdk else found
+
+
+def which(name: str) -> str | None:
+    """PATH first, then the usual folders. On Windows this also finds .exe, .cmd and .bat files."""
+    return shutil.which(name) or shutil.which(name, path=os.pathsep.join(tool_dirs()))
+
+
+def iphone_pythons() -> list[str]:
+    """Interpreters of a `uv tool install pymobiledevice3`, best first."""
+    home, windows = os.path.expanduser("~"), os_id() == "windows"
+    roots = [os.environ.get("UV_TOOL_DIR")]
+    if windows:
+        roots += [os.path.join(os.environ[name], "uv", "tools") for name in ("APPDATA", "LOCALAPPDATA") if name in os.environ]
+    else:
+        roots += [os.path.join(os.environ.get("XDG_DATA_HOME") or f"{home}/.local/share", "uv", "tools")]
+        roots += [f"{home}/.local/share/uv/tools"]
+    python = ("Scripts", "python.exe") if windows else ("bin", "python")
+    found = [os.path.join(root, "pymobiledevice3", *python) for root in roots if root]
+    try:
+        with open(which("pymobiledevice3") or os.devnull, "rb") as script:
+            first_line = script.readline().decode("utf-8", "replace").strip()
+        if first_line.startswith("#!"):
+            found.append(first_line[2:].strip())
+    except OSError:
+        pass
+    return [path for path in dict.fromkeys(found) if os.access(path, os.X_OK)]
+
+
+def tool_options() -> dict:
+    # ffmpeg honours http_proxy, which would send loopback URLs (and tokens) through a proxy.
+    env = {key: value for key, value in os.environ.items() if key.lower() not in ("http_proxy", "all_proxy")}
+    return {"env": env, "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+
+
+def try_tool(command: list[str], timeout: float) -> bytes | None:
+    """stdout, which may be empty, or None when the tool failed."""
+    try:
+        result = subprocess.run(
+            command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, **tool_options()
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def imagemagick(action: str) -> list[str] | None:
+    """The `convert` or `identify` command of ImageMagick 7 or 6."""
+    if magick := which("magick"):
+        return [magick, "identify"] if action == "identify" else [magick]
+    # On Windows, convert.exe is a disk tool.
+    old = which(action) if os_id() != "windows" else None
+    return [old] if old else None
+
+
+def open_with_pillow(path: str, ext: str):
+    if ext in RAW_PHOTOS or ext == "svg":
+        return None  # Pillow would return the tiny preview inside a RAW file.
+    try:
+        from PIL import Image
+
+        if ext in HEIF_PHOTOS:
+            from pillow_heif import register_heif_opener
+
+            register_heif_opener()
+    except ImportError:
+        return None
+    Image.MAX_IMAGE_PIXELS = 400_000_000  # Phones take 200 MP photos.
+    return Image.open(path)
+
+
+def orientation_field(data: bytes) -> tuple[int, str] | None:
+    """(offset, byte order) of the EXIF orientation in the first bytes of a JPEG, a TIFF or most RAW files."""
+    start = 0
+    if data[:2] not in (b"II", b"MM"):
+        start = next((at + len(mark) for mark in (b"Exif\0\0", b"CMT1") if (at := data.find(mark)) >= 0), len(data))
+    order = {b"II": "little", b"MM": "big"}.get(data[start : start + 2])
+    if order is None:
+        return None
+    first = start + int.from_bytes(data[start + 4 : start + 8], order)
+    for entry in range(first + 2, first + 2 + 12 * int.from_bytes(data[first : first + 2], order), 12):
+        if int.from_bytes(data[entry : entry + 2], order) == 0x0112:
+            return entry + 8, order
+    return None
+
+
+def photo_orientation(path: str, ext: str) -> int:
+    """EXIF orientation 1 to 8, from the file itself: sips on recent versions of macOS no longer tells."""
+    with open(path, "rb") as photo:
+        data = photo.read(512 * 1024)
+    if ext in (*HEIF_PHOTOS, "avif"):  # These keep the rotation, counterclockwise, in the header.
+        turn = re.search(rb"irot(.)", data.partition(b"mdat")[0], re.DOTALL)
+        return {1: 8, 2: 3, 3: 6}.get(turn[1][0] & 3, 1) if turn else 1
+    field = orientation_field(data)
+    value = int.from_bytes(data[field[0] : field[0] + 2], field[1]) if field else 1
+    return value if 1 <= value <= 8 else 1
+
+
+def size_with_sips(path: str, ext: str) -> tuple[int, int] | None:
+    sips = which("sips") if os_id() == "macos" else None
+    out = try_tool([sips, "-g", "pixelWidth", "-g", "pixelHeight", path], 30) if sips else None
+    values = {key: int(value) for key, value in re.findall(rb"(pixelWidth|pixelHeight): ([0-9]+)", out or b"")}
+    if len(values) < 2:
+        return None
+    width, height = values[b"pixelWidth"], values[b"pixelHeight"]
+    return (height, width) if photo_orientation(path, ext) >= 5 else (width, height)
+
+
+def jpeg_with_sips(path: str, ext: str, target: str, size: int) -> bool:
+    sips = which("sips") if os_id() == "macos" else None
+    # Mirrored photos are left to the other tools.
+    turn = {1: [], 3: ["-r", "180"], 6: ["-r", "90"], 8: ["-r", "270"]}.get(photo_orientation(path, ext))
+    if not sips or turn is None:
+        return False
+    command = [sips, "-s", "format", "jpeg", "-s", "formatOptions", "80", "-Z", str(size), *turn, path, "--out", target]
+    if try_tool(command, 90) is None:
+        return False
+    with open(target, "r+b") as picture:  # sips turns the pixels but keeps the old tag, which would turn them again.
+        if field := orientation_field(picture.read(64 * 1024)):
+            picture.seek(field[0])
+            picture.write((1).to_bytes(2, field[1]))
+    return True
+
+
+def size_with_pillow(path: str, ext: str) -> tuple[int, int] | None:
+    image = open_with_pillow(path, ext)
+    if image is None:
+        return None
+    with image:
+        if ext in ("tif", "tiff"):  # Pillow versions differ in when they rotate a TIFF.
+            from PIL import ImageOps
+
+            return ImageOps.exif_transpose(image).size
+        width, height = image.size
+        return (height, width) if image.getexif().get(0x0112, 1) in (5, 6, 7, 8) else (width, height)
+
+
+def jpeg_with_pillow(path: str, ext: str, target: str, size: int) -> bool:
+    image = open_with_pillow(path, ext)
+    if image is None or image.mode[0] in "IF":  # Pillow clips 16-bit and float images to white.
+        return False
+    from PIL import Image, ImageOps
+
+    with image:
+        profile = image.info.get("icc_profile") if image.mode in ("RGB", "RGBA") else None
+        clear = image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info
+        picture = image.convert("RGBA") if clear else image.convert("RGB") if image.mode == "P" else image
+        picture.thumbnail((size, size))
+        picture = ImageOps.exif_transpose(picture)
+        if clear:
+            background = Image.new("RGB", picture.size, "white")
+            background.paste(picture, mask=picture.getchannel("A"))
+            picture = background
+        picture.convert("RGB").save(target, "JPEG", quality=85, icc_profile=profile)
+    return True
+
+
+def size_with_imagemagick(path: str, ext: str) -> tuple[int, int] | None:
+    command = imagemagick("identify")
+    if not command or ext not in MAGICK_FORMATS:
+        return None
+    source = f"{MAGICK_FORMATS[ext]}:{path}[0]"
+    fields = (try_tool([*command, "-format", "%w %h %[orientation]\n", source], 60) or b"").decode().split()
+    if len(fields) < 2:
+        return None
+    width, height = int(fields[0]), int(fields[1])
+    # HEIC and AVIF arrive already rotated.
+    turned = ext not in (*HEIF_PHOTOS, "avif") and fields[2:3] in (["LeftTop"], ["RightTop"], ["RightBottom"], ["LeftBottom"])
+    return (height, width) if turned else (width, height)
+
+
+def jpeg_with_imagemagick(path: str, ext: str, target: str, size: int) -> bool:
+    command = imagemagick("convert")
+    if not command or ext not in MAGICK_FORMATS:
+        return False
+    turn = [] if ext in (*HEIF_PHOTOS, "avif") else ["-auto-orient"]
+    command += [f"{MAGICK_FORMATS[ext]}:{path}[0]", *turn, "-resize", f"{size}x{size}>", "-background", "white"]
+    command += ["-flatten", "-colorspace", "sRGB", "-quality", "85", f"jpeg:{target}"]
+    return try_tool(command, 90) is not None
+
+
+def heif_as_jpeg(path: str, ext: str, folder: str) -> str | None:
+    """A full-size, already rotated JPEG made by libheif."""
+    convert = (which("heif-convert") or which("heif-dec")) if ext in HEIF_PHOTOS else None
+    if not convert:
+        return None
+    try_tool([convert, "-q", "92", path, os.path.join(folder, "heif.jpg")], 60)
+    names = ("heif.jpg", "heif-1.jpg")  # Files with several pictures are numbered.
+    return next((full for name in names if os.path.exists(full := os.path.join(folder, name))), None)
+
+
+def size_with_libheif(path: str, ext: str) -> tuple[int, int] | None:
+    with tempfile.TemporaryDirectory(prefix="mosaic-heif-") as folder:
+        picture = heif_as_jpeg(path, ext, folder)
+        info = ffprobe_photo(picture) if picture else None
+    return info[:2] if info else None
+
+
+def jpeg_with_libheif(path: str, ext: str, target: str, size: int) -> bool:
+    with tempfile.TemporaryDirectory(prefix="mosaic-heif-") as folder:
+        picture = heif_as_jpeg(path, ext, folder)
+        return bool(picture) and ffmpeg_photo(["-noautorotate"], picture, "", target, size)
+
+
+def ffprobe_photo(path: str) -> tuple[int, int, bool, str] | None:
+    """Stored width and height, whether showing it swaps them, and the filters that ffmpeg needs to rotate it."""
+    ffprobe = which("ffprobe")
+    entries = "stream=width,height:stream_side_data=rotation:frame=width:frame_tags=Orientation:frame_side_data=rotation"
+    command = [ffprobe or "", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_entries", entries]
+    out = try_tool([*command, "-of", "json", path], 30) if ffprobe else None
+    raw = json.loads(out) if out else {}
+    stream, frame = (raw.get("streams") or [{}])[0], (raw.get("frames") or [{}])[0]
+    if not stream.get("width") or not stream.get("height"):
+        return None
+    side_data = [*stream.get("side_data_list", []), *frame.get("side_data_list", [])]
+    rotation = next((data["rotation"] for data in side_data if "rotation" in data), None)
+    if rotation is not None:  # Newer versions of ffmpeg read EXIF and rotate on their own.
+        return stream["width"], stream["height"], abs(int(rotation)) % 180 == 90, ""
+    tag = str(frame.get("tags", {}).get("Orientation", "")).strip()
+    orientation = int(tag) if tag.isdigit() else 1
+    return stream["width"], stream["height"], orientation in (5, 6, 7, 8), EXIF_FILTERS.get(orientation, "")
+
+
+def ffmpeg_photo(options: list[str], path: str, filters: str, target: str, size: int) -> bool:
+    ffmpeg = which("ffmpeg")
+    scale = f"scale=w='if(gte(iw,ih),min(iw,{size}),-2)':h='if(gte(iw,ih),-2,min(ih,{size}))',format=yuvj420p"
+    command = [ffmpeg or "", "-nostdin", "-y", "-v", "error", *options, "-i", path, "-map", "0:v:0", "-frames:v", "1"]
+    command += ["-vf", filters + scale, "-q:v", "3", "-c:v", "mjpeg", "-f", "image2", "-update", "1", target]
+    return bool(ffmpeg) and try_tool(command, 60) is not None
+
+
+def size_with_ffprobe(path: str, ext: str) -> tuple[int, int] | None:
+    # ffmpeg sees one tile of a HEIC and the small preview in a RAW file: a wrong answer rather than a fallback.
+    info = ffprobe_photo(path) if ext not in (*HEIF_PHOTOS, *RAW_PHOTOS) else None
+    if not info:
+        return None
+    width, height, swap, _ = info
+    return (height, width) if swap else (width, height)
+
+
+def jpeg_with_ffmpeg(path: str, ext: str, target: str, size: int) -> bool:
+    info = ffprobe_photo(path) if ext not in (*HEIF_PHOTOS, *RAW_PHOTOS) else None
+    return info is not None and ffmpeg_photo([], path, info[3], target, size)
+
+
+def photo_size(path: str, ext: str) -> tuple[int, int] | None:
+    """Width and height as displayed. The first tool that can read the photo decides."""
+    for read in (size_with_sips, size_with_pillow, size_with_imagemagick, size_with_libheif, size_with_ffprobe):
+        try:
+            if size := read(path, ext):
+                return size
+        except Exception:  # Pillow raises almost anything for a damaged file. Try the next tool.
+            continue
+    return None
+
+
+def photo_to_jpeg(path: str, ext: str, target: str, size: int) -> bool:
+    """Write an upright JPEG with a longest edge of `size` to `target`, on this computer."""
+    for write in (jpeg_with_sips, jpeg_with_pillow, jpeg_with_imagemagick, jpeg_with_libheif, jpeg_with_ffmpeg):
+        try:
+            if write(path, ext, target, size) and os.path.getsize(target):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+# ---- End of the shared block -------------------------------------------------------------------------
+
+
 # ---- External tools --------------------------------------------------------------------------------
 
 
-def find_tool(name, *fallbacks):
-    for candidate in (shutil.which(name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", *fallbacks):
-        if candidate and os.access(candidate, os.X_OK):
-            return candidate
-    hint = " (try: brew install ffmpeg)" if name.startswith("ff") else ""
-    raise BridgeError("tool_missing", f"{name} is not installed{hint}.")
-
-
-def tool_env():
-    # ffmpeg honours http_proxy, which would send loopback URLs (and tokens) through a proxy.
-    return {key: value for key, value in os.environ.items() if key.lower() not in ("http_proxy", "all_proxy")}
+def find_tool(name):
+    if path := which(name):
+        return path
+    command = install_command(name)
+    raise BridgeError("tool_missing", f"{name} is not installed{f' (try: {command})' if command else ''}.")
 
 
 def run_tool(*command, timeout=None):
     try:
-        return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, env=tool_env())
+        return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, **tool_options())
     except subprocess.TimeoutExpired as exc:
         raise BridgeError("tool_timeout", f"{os.path.basename(command[0])} timed out.") from exc
 
@@ -246,8 +586,12 @@ def http_input_options(source):
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def http_open(url, token=None, headers=None, timeout=30):
-    request = urllib.request.Request(url, headers=headers or {})
+def http_open(url, token=None, headers=None, timeout=30, data=None):
+    """GET, or POST when there is `data` to send as JSON."""
+    body = None if data is None else json.dumps(data).encode()
+    request = urllib.request.Request(url, data=body, headers=headers or {})
+    if body is not None:
+        request.add_header("Content-Type", "application/json")
     if token:
         request.add_header("Authorization", f"Bearer {token}")
     try:
@@ -259,16 +603,25 @@ def http_open(url, token=None, headers=None, timeout=30):
             raise BridgeError(str(detail.get("error", f"http_{exc.code}")), str(detail.get("message", body))) from exc
         except (ValueError, AttributeError):
             raise BridgeError(f"http_{exc.code}", redact(body.strip()) or f"HTTP {exc.code}") from exc
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise BridgeError("bridge_unreachable", f"Could not reach the Mosaic bridge: {redact(str(exc))}") from exc
 
 
-def http_json(url, token, timeout=120):
-    with http_open(url, token, timeout=timeout) as response:
+def http_json(url, token, timeout=120, data=None):
+    with http_open(url, token, timeout=timeout, data=data) as response:
         return json.loads(response.read())
 
 
 # ---- Sources: where media is read from (always read-only) ------------------------------------------
+
+
+def media_catalog(url, token):
+    """Return metadata without the session-bearing URLs used by the preview UI."""
+    items = http_json(url, token)
+    for item in items:
+        item.pop("thumbUrl", None)
+        item.pop("streamUrl", None)
+    return items
 
 
 class MosaicApp:
@@ -277,6 +630,13 @@ class MosaicApp:
     def __init__(self, base_url, token):
         self.base = base_url.rstrip("/")
         self.token = token
+        self.health = {}
+
+    def settings(self):
+        return http_json(f"{self.base}/api/settings", self.token, timeout=10)
+
+    def save_settings(self, changes):
+        return http_json(f"{self.base}/api/settings", self.token, timeout=10, data=changes)
 
     def devices(self):
         return http_json(f"{self.base}/api/devices", self.token)
@@ -286,7 +646,7 @@ class MosaicApp:
 
     def media(self, device_id, folder=None):
         query = f"?folder={quote(folder, safe='')}" if folder else ""
-        return http_json(f"{self.base}/api/devices/{quote(device_id, safe='')}/media{query}", self.token)
+        return media_catalog(f"{self.base}/api/devices/{quote(device_id, safe='')}/media{query}", self.token)
 
     def locate(self, device_id, path):
         return f"{self.base}/media/{quote(device_id, safe='')}/{quote(path)}?token={quote(self.token, safe='')}"
@@ -306,12 +666,13 @@ class IPhones:
         if not os.path.exists(helper):
             raise BridgeError("helper_missing", f"iphone_afc_helper.py was not found at {helper}.")
         # The helper re-execs itself under the right interpreter if this one lacks pymobiledevice3.
-        python = HELPER_PYTHON_FALLBACK if os.access(HELPER_PYTHON_FALLBACK, os.X_OK) else sys.executable
+        python = next(iter(iphone_pythons()), sys.executable)
         process = subprocess.Popen(
             [python, helper, "--serve", "--port", "0"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             env={**os.environ, "MOSAIC_HELPER_TOKEN": self._token},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         atexit.register(self._stop, process)
         startup_limit = threading.Timer(20, process.kill)
@@ -343,14 +704,216 @@ class IPhones:
 
     def media(self, device_id, folder=None):
         query = f"?folder={quote(folder, safe='')}" if folder else ""
-        items = http_json(self._url(device_id, "media") + query, self._token)
-        for item in items:  # These URLs die with this process, so do not hand them out.
-            item.pop("thumbUrl", None)
-            item.pop("streamUrl", None)
-        return items
+        return media_catalog(self._url(device_id, "media") + query, self._token)
 
     def locate(self, device_id, path):
         return f"{self._url(device_id, 'stream')}?path={quote(path, safe='')}&token={self._token}"
+
+
+# ---- External drives -------------------------------------------------------------------------------
+# The same rules and names as src-tauri/src/devices/drives.rs. These functions only ask the system what is
+# connected; nothing on a drive is opened here.
+
+LINUX_MEDIA_ROOTS = ("/media", "/run/media", "/mnt")  # Anything mounted here counts as external.
+# The disk behind any of these runs the system, even when it is a USB drive or an SD card.
+LINUX_SYSTEM_MOUNTS = ("/", "/boot", "/boot/efi", "/boot/firmware", "/efi", "/home", "/usr", "/var", "/sysroot")
+LINUX_VIRTUAL_FILESYSTEMS = (
+    "autofs", "binfmt_misc", "bpf", "configfs", "debugfs", "devpts", "devtmpfs", "efivarfs", "fuse.gvfsd-fuse",
+    "fuse.lxcfs", "fuse.portal", "fuse.snapfuse", "fusectl", "hugetlbfs", "mqueue", "nsfs", "overlay", "proc", "pstore",
+    "ramfs", "rpc_pipefs", "securityfs", "squashfs", "sysfs", "tmpfs", "tracefs",
+)  # fmt: skip
+SYSFS_BLOCK = "/sys/class/block"
+
+
+def within(path, folder):
+    return Path(path) == Path(folder) or Path(folder) in Path(path).parents
+
+
+def parse_mounts(text):
+    """(source, target, filesystem) from /proc/mounts, which writes spaces and backslashes as octal."""
+    decode = lambda field: re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), field.encode()).decode("utf-8", "replace")
+    rows = (line.split(" ") for line in text.splitlines())
+    return [(decode(row[0]), decode(row[1]), row[2]) for row in rows if len(row) >= 3]
+
+
+def read_mounts():
+    try:
+        return parse_mounts(Path("/proc/mounts").read_text("utf-8", "replace"))
+    except OSError:
+        return []
+
+
+def lsblk_removable():
+    """Device paths that lsblk calls removable. Empty when lsblk is missing; sysfs answers then."""
+    lsblk = which("lsblk")
+    out = try_tool([lsblk, "-p", "-J", "-o", "NAME,MOUNTPOINT,RM,TRAN,HOTPLUG,LABEL"], 10) if lsblk else None
+    found = set()
+
+    def visit(node, inherited):
+        yes = lambda key: node.get(key) in (True, "1", 1)
+        name = str(node.get("name", ""))
+        # Built-in eMMC storage also claims to be hot-pluggable.
+        removable = inherited or yes("rm") or node.get("tran") in ("usb", "ieee1394")
+        removable = removable or (yes("hotplug") and "mmcblk" not in name)
+        if removable:
+            found.add(name)
+        for child in node.get("children", []):
+            visit(child, removable)
+
+    try:
+        for node in json.loads(out or b"{}").get("blockdevices", []):
+            visit(node, False)
+    except (ValueError, AttributeError, TypeError):
+        pass
+    return found
+
+
+def physical_disks(device, depth=4):
+    """The sysfs folders of the disks behind a device, also below an encrypted or logical volume."""
+    real = Path(SYSFS_BLOCK, device).resolve()
+    if not real.is_dir():
+        return []
+    if (real / "partition").exists():
+        real = real.parent
+    slaves = sorted((real / "slaves").iterdir()) if depth and (real / "slaves").is_dir() else []
+    return [disk for slave in slaves for disk in physical_disks(slave.name, depth - 1)] or [real]
+
+
+def is_removable_disk(disk):
+    def reads(name, value):
+        try:
+            return (disk / name).read_text().strip() == value
+        except OSError:
+            return False
+
+    # USB disks report `removable` as 0, and so do built-in SD card slots.
+    on_usb = any(re.fullmatch(r"usb[0-9]+", part) for part in disk.parts)
+    return on_usb or reads("removable", "1") or reads("device/type", "SD")
+
+
+def linux_external_mounts():
+    mounts, by_lsblk = read_mounts(), lsblk_removable()
+
+    def disks(source):
+        # /dev/mapper/luks-1 is a link to ../dm-0.
+        return physical_disks(os.path.basename(os.path.realpath(source))) if source.startswith("/dev/") else []
+
+    system = [disk for source, target, _ in mounts if target in LINUX_SYSTEM_MOUNTS for disk in disks(source)]
+    found = []
+    for source, target, filesystem in mounts:
+        if filesystem in LINUX_VIRTUAL_FILESYSTEMS or filesystem.startswith("cgroup"):
+            continue
+        # WSL shows the Windows system drive as /mnt/c.
+        if source.startswith(("/dev/loop", "/dev/zram", "C:")) or target in LINUX_SYSTEM_MOUNTS:
+            continue
+        if within(target, "/boot") or within(target, "/snap"):
+            continue
+        behind = disks(source)
+        removable = source in by_lsblk or any(is_removable_disk(disk) for disk in behind)
+        if any(within(target, root) for root in LINUX_MEDIA_ROOTS) or (
+            removable and not any(disk in system for disk in behind)
+        ):
+            found.append((source, target))
+    return found
+
+
+def linux_drives():
+    """[(name, label, path)] for every external drive."""
+    found = []
+    for source, target in linux_external_mounts():
+        name = os.path.basename(target)
+        # The same drive can be mounted twice, a folder can be mounted over, and containers mount single files.
+        known = any(target == path or (source.startswith("/dev/") and source == other) for other, _, path in found)
+        if known or not name or name.startswith(".") or not os.path.isdir(target):
+            continue
+        if any(name == taken for _, taken, _ in found):
+            name = f"{name} ({source.rsplit('/', 1)[-1]})"
+        found.append((source, name, target))
+    return sorted((name, name, target) for _, name, target in found)
+
+
+def windows_bus_type(letter):
+    """How the disk behind a drive letter is attached. Opens it with no access rights, not even to read."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CreateFileW.argtypes = (
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+    )  # fmt: skip
+    kernel32.DeviceIoControl.argtypes = (
+        ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    )  # fmt: skip
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    no_access, share_all, open_existing, storage_query = 0, 3, 3, 0x002D1400
+    disk = kernel32.CreateFileW(f"\\\\.\\{letter}:", no_access, share_all, None, open_existing, 0, None)
+    if disk in (None, ctypes.c_void_p(-1).value):
+        return None
+    try:
+        query, descriptor, returned = (wintypes.DWORD * 3)(), (wintypes.DWORD * 256)(), wintypes.DWORD()
+        answered = kernel32.DeviceIoControl(
+            disk, storage_query, query, ctypes.sizeof(query), descriptor, ctypes.sizeof(descriptor),
+            ctypes.byref(returned), None,
+        )  # fmt: skip
+        return descriptor[7] if answered and returned.value >= 32 else None  # STORAGE_DEVICE_DESCRIPTOR.BusType
+    finally:
+        kernel32.CloseHandle(disk)
+
+
+def windows_drive_type(letter):
+    import ctypes
+
+    return ctypes.windll.kernel32.GetDriveTypeW(f"{letter}:\\")
+
+
+def windows_label(letter):
+    """The volume label, which may be empty. None for a card reader without a card."""
+    import ctypes
+
+    kernel32, label = ctypes.windll.kernel32, ctypes.create_unicode_buffer(261)
+    previous = kernel32.SetErrorMode(1)  # No "insert a disk" dialog.
+    ready = kernel32.GetVolumeInformationW(f"{letter}:\\", label, len(label), None, None, None, None, 0)
+    kernel32.SetErrorMode(previous)
+    return label.value if ready else None
+
+
+def is_external_letter(letter):
+    removable, fixed = 2, 3
+    if letter.upper() == (os.environ.get("SystemDrive") or "C:")[:1].upper():
+        return False
+    kind = windows_drive_type(letter)
+    # FireWire, USB and SD. External hard drives call themselves fixed.
+    return kind == removable or (kind == fixed and windows_bus_type(letter) in (4, 7, 12))
+
+
+def windows_drives():
+    found = []
+    for letter in map(chr, range(ord("A"), ord("Z") + 1)):
+        label = windows_label(letter) if is_external_letter(letter) else None
+        if label is not None:
+            found.append((f"{letter}:", f"{label or 'Drive'} ({letter}:)", f"{letter}:\\"))
+    return found
+
+
+def on_external_drive(path):
+    """Whether a path with its links resolved is on a phone, card or drive that Mosaic must never write to."""
+    system = os_id()
+    if system == "macos":
+        return within(path, "/Volumes")
+    if system == "windows":
+        drive = PureWindowsPath(path).drive
+        if drive.startswith(("\\\\?\\", "\\\\.\\")):
+            return True  # A volume without a drive letter, or a raw device.
+        return len(drive) == 2 and is_external_letter(drive[0].upper())
+    # File managers open phones and cameras at /run/user/<id>/gvfs.
+    parts = Path(path).parts
+    return (
+        (parts[:3] == ("/", "run", "user") and parts[4:5] == ("gvfs",))
+        or any(within(path, root) for root in LINUX_MEDIA_ROOTS)
+        or any(within(path, target) for _, target in linux_external_mounts())
+    )
 
 
 class LocalFolders:
@@ -358,25 +921,30 @@ class LocalFolders:
 
     def devices(self):
         found = []
-        for entry in sorted(os.scandir("/Volumes"), key=lambda e: e.name):
-            if entry.is_symlink() or not entry.is_dir() or not self._is_external(entry.path):
-                continue
-            device_id = f"volume:{entry.name}"
+        for name, label, path in self._drives():
+            device_id = f"volume:{name}"
             items = self.media(device_id)
             found.append(
                 {
                     "id": device_id,
-                    "name": entry.name,
+                    "name": label,
                     "kind": "volume",
-                    "protocol": "macOS Volume",
+                    "protocol": {"macos": "macOS", "windows": "Windows", "linux": "Linux"}[os_id()] + " Volume",
                     "status": "ready",
-                    "mountPath": entry.path,
+                    "mountPath": path,
                     "itemCount": len(items),
                     "totalBytes": sum(item["sizeBytes"] for item in items),
                     "readOnly": True,
                 }
             )
         return found
+
+    def _drives(self):
+        """[(name, label, path)] of the connected drives."""
+        if os_id() != "macos":
+            return windows_drives() if os_id() == "windows" else linux_drives()
+        entries = sorted(os.scandir("/Volumes"), key=lambda entry: entry.name)
+        return [(e.name, e.name, e.path) for e in entries if not e.is_symlink() and e.is_dir() and self._is_external(e.path)]
 
     @staticmethod
     def _is_external(path):
@@ -389,21 +957,26 @@ class LocalFolders:
             return False
         return not info.get("Internal", True) or bool(info.get("RemovableMedia"))
 
-    @staticmethod
-    def _root(device_id):
+    def _root(self, device_id):
         kind, _, value = device_id.partition(":")
-        if kind == "volume":
-            if not value or "/" in value or value in (".", ".."):
-                raise BridgeError("unknown_device", f"Unknown volume: {device_id}")
+        if kind != "volume":
+            root = Path(value)
+        elif not value or "/" in value or value in (".", ".."):
+            raise BridgeError("unknown_device", f"Unknown volume: {device_id}")
+        elif os_id() == "macos":
             root = Path("/Volumes") / value
         else:
-            root = Path(value)
+            path = next((path for name, _, path in self._drives() if name == value), None)
+            if path is None:
+                raise BridgeError("disconnected", f"{value} is not connected.")
+            root = Path(path)
         if not root.is_absolute() or not root.is_dir():
             raise BridgeError("disconnected", f"{root} is not available.")
         return root
 
     def folders(self, device_id):
-        return folder_tree(self.media(device_id), self._root(device_id).name)
+        root = self._root(device_id)
+        return folder_tree(self.media(device_id), root.name or str(root))
 
     def media(self, device_id, folder=None):
         root = self._root(device_id)
@@ -420,7 +993,11 @@ class LocalFolders:
                 except OSError:
                     continue
                 created = getattr(stat, "st_birthtime", stat.st_mtime)
-                items.append(media_item(device_id, os.path.relpath(full, root), stat.st_size, created, stat.st_mtime))
+                path = Path(full).relative_to(root).as_posix()
+                item = media_item(device_id, path, stat.st_size, created, stat.st_mtime)
+                if item["ext"] == "ts" and is_text_source(full):
+                    item.update(kind="other", mimeType="text/plain")
+                items.append(item)
         return sorted(items, key=lambda item: (item["createdAt"], item["relativePath"]), reverse=True)
 
     def locate(self, device_id, path):
@@ -442,7 +1019,7 @@ class AndroidPhones:
 
     @staticmethod
     def _adb():
-        return find_tool("adb", ADB_FALLBACK)
+        return find_tool("adb")
 
     def _shell(self, serial, command):
         result = run_tool(self._adb(), "-s", serial, "shell", command, timeout=120)
@@ -633,6 +1210,11 @@ class Direct:
 
 def connect(args):
     """Prefer the running Mosaic app; fall back to reading devices directly."""
+    return running_app(args) or Direct()
+
+
+def running_app(args):
+    """The bridge of the running Mosaic, or None."""
     explicit = args.url or os.environ.get("MOSAIC_BRIDGE_URL")
     token = args.token or os.environ.get("MOSAIC_BRIDGE_TOKEN")
     url = explicit
@@ -644,22 +1226,23 @@ def connect(args):
         except (OSError, ValueError, AttributeError):
             url = None
     if not url:
-        return Direct()
+        return None
     parts = urlsplit(url)
     token = token or parse_qs(parts.query).get("token", [""])[0]
-    # The token must never leave this Mac, whatever a workspace file claims.
-    if parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost", "::1"):
+    # The token must never leave this computer, whatever a workspace file claims.
+    if parts.scheme != "http" or parts.hostname not in LOOPBACK:
         raise BridgeError("invalid_bridge_url", "The Mosaic bridge URL must be http://127.0.0.1:<port>.")
     app = MosaicApp(f"http://{parts.netloc}", token)
     try:
-        if http_json(f"{app.base}/health", token, timeout=2).get("ok"):
+        app.health = http_json(f"{app.base}/health", token, timeout=2)
+        if app.health.get("ok"):
             return app
         raise BridgeError("bridge_unhealthy", "The Mosaic bridge reported a problem.")
     except (BridgeError, ValueError, AttributeError) as exc:
         if args.url:
             raise BridgeError("bridge_unreachable", f"No Mosaic bridge answered at {parts.netloc}: {exc}") from exc
-        note(f"Mosaic is not available ({exc}); reading devices directly.")
-        return Direct()
+        note(f"Mosaic is not available ({exc}); continuing without it.")
+        return None
 
 
 # ---- Workspace state -------------------------------------------------------------------------------
@@ -670,18 +1253,76 @@ def guess_workspace(args):
     if explicit:
         return Path(explicit).expanduser().resolve()
     here = Path.cwd().resolve()
-    markers = ("bridge.json", "selection.json")
+    markers = ("bridge.json", "selection.json", "manifest.json", "settings.json")
     parents = (here, *here.parents)
-    return next((p for p in parents if any((p / DATA_DIR / marker).is_file() for marker in markers)), None)
+    found = next((p for p in parents if any((p / DATA_DIR / marker).is_file() for marker in markers)), None)
+    # Then the Mosaic source folder, which is also a workspace.
+    found = found or next((p for p in parents if (p / "AGENTS.md").is_file() and (p / "scripts/media-bridge").is_file()), None)
+    if found or here in (Path.home().resolve(), Path(here.anchor)):
+        return found  # A stray command must not turn the whole home folder into a workspace.
+    try:
+        return Workspace(here).root
+    except BridgeError:
+        return None
+
+
+@contextmanager
+def file_lock(path):
+    """An exclusive lock that the Mosaic app respects too."""
+    with open(path, "a") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # Closing the file releases it.
+            yield
+            return
+        while True:
+            try:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                    raise
+                time.sleep(0.05)  # Another command or the app holds it.
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def write_json_file(path, data, mode=0o644):
+    """Replaces the file in one step, so nobody ever reads half of it."""
+    handle, temporary = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as file:
+            json.dump(data, file, indent=2, ensure_ascii=False)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.chmod(temporary, mode)
+        for attempt in range(20):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:  # Windows refuses while the app is reading the old file.
+                if os_id() != "windows" or attempt == 19:
+                    raise
+                time.sleep(0.05)
+    except BaseException:
+        os.unlink(temporary)
+        raise
 
 
 class Workspace:
     def __init__(self, root):
         if root is None:
             raise BridgeError("no_workspace", "Pass --workspace <dir>.")
+        if on_external_drive(root):
+            message = f"{root} is on an external drive or device, which Mosaic only reads. Choose a project on this computer."
+            raise BridgeError("invalid_workspace", message)
         if not root.is_dir():
             raise BridgeError("no_workspace", f"{root} is not a directory.")
-        if "DCIM" in root.parts:
+        if any(part.upper() == "DCIM" for part in root.parts):
             raise BridgeError("invalid_workspace", "A workspace cannot live inside a device's DCIM folder.")
         if DATA_DIR in root.parts:
             raise BridgeError("invalid_workspace", f"Pass the project folder, not the {DATA_DIR} folder inside it.")
@@ -699,23 +1340,24 @@ class Workspace:
     @contextmanager
     def locked(self):
         """Serialises concurrent media-bridge commands that update the same JSON files."""
-        with open(self.folder() / "state.lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with file_lock(self.folder() / "state.lock"):
             yield
 
     def write_json(self, name, data):
-        handle, temporary = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=self.data)
+        write_json_file(self.data / name, data)
+
+    def read_settings(self):
         try:
-            with os.fdopen(handle, "w", encoding="utf-8") as file:
-                json.dump(data, file, indent=2, ensure_ascii=False)
-                file.write("\n")
-                file.flush()
-                os.fsync(file.fileno())
-            os.chmod(temporary, 0o644)
-            os.replace(temporary, self.data / name)
-        except BaseException:
-            os.unlink(temporary)
-            raise
+            stored = json.loads((self.data / "settings.json").read_text("utf-8"))
+            if isinstance(stored, dict):
+                return stored
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError):
+            pass
+        # The file may have said "off", so do not approve anything on a guess.
+        note("settings.json was unreadable; treating auto-approval as off.")
+        return {"autoApprove": False}
 
     def read_status(self):
         status = {
@@ -915,7 +1557,7 @@ def probe_clip(source):
 
 @contextmanager
 def photo_on_disk(source, limit=None):
-    """sips needs a real file; remote photos get a scratch copy that is gone when the block ends."""
+    """Photo tools need a real file; remote photos get a scratch copy that is gone when the block ends."""
     if not source.startswith("http://"):
         yield source
         return
@@ -928,20 +1570,20 @@ def photo_on_disk(source, limit=None):
         yield str(target)
 
 
+PHOTO_HELP = "HEIC and RAW photos need sips (macOS), ImageMagick, heif-convert or Pillow with pillow-heif. Run: media-bridge check-tools"
+
+
 def probe_photo(source, ext):
     for limit in (PHOTO_HEADER_BYTES, None):
         with photo_on_disk(source, limit) as path:
-            result = run_tool("/usr/bin/sips", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "orientation", path, timeout=30)
-        values = dict(re.findall(rb"(pixelWidth|pixelHeight|orientation): ([0-9]+)", result.stdout))
-        if b"pixelWidth" in values and b"pixelHeight" in values:
-            width, height = int(values[b"pixelWidth"]), int(values[b"pixelHeight"])
-            if int(values.get(b"orientation", 1)) >= 5:
-                width, height = height, width
+            size = photo_size(path, ext)
+        if size:
+            width, height = size
             return {
                 "width": width, "height": height, "codec": ext, "orientation": orientation_of(width, height),
                 "is4k": False,
             }  # fmt: skip
-    raise BridgeError("unreadable_media", "The photo could not be read.")
+    raise BridgeError("unreadable_media", f"The photo could not be read. {PHOTO_HELP}")
 
 
 def media_path(args):
@@ -1005,20 +1647,31 @@ def cmd_extract_frames(args):
     folder = workspace.folder("temp_cache/frames") / workspace.claim("frames", stem, args.device, path)
     folder.mkdir(exist_ok=True)
     size = args.max_size
+    # Hardware decoding is faster, but not every build, chip or clip supports it. The CPU always works.
+    attempts = [["-hwaccel", "videotoolbox"], []] if os_id() == "macos" else [[]]
     with tempfile.TemporaryDirectory(prefix=".partial-", dir=folder) as staging:
-        # round=up makes frame N show exactly start + N/fps; the default rounding is up to half a step late.
-        result = run_tool(
-            find_tool("ffmpeg"), "-nostdin", "-v", "error", "-hwaccel", "videotoolbox", *http_input_options(location),
-            "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", location, "-map", "0:v:0", "-vf",
-            f"fps={args.fps}:round=up,scale=w='if(gte(iw,ih),min(iw,{size}),-2)':h='if(gte(iw,ih),-2,min(ih,{size}))',"
-            "format=yuvj420p", "-q:v", "3", f"{staging}/%06d.jpg",
-        )  # fmt: skip
+        best, names = staging, []
+        for number, hardware in enumerate(attempts):
+            part = os.path.join(staging, str(number))
+            os.mkdir(part)
+            # round=up makes frame N show exactly start + N/fps; the default rounding is up to half a step late.
+            tried = run_tool(
+                find_tool("ffmpeg"), "-nostdin", "-v", "error", *hardware, *http_input_options(location),
+                "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}", "-i", location, "-map", "0:v:0", "-vf",
+                f"fps={args.fps}:round=up,scale=w='if(gte(iw,ih),min(iw,{size}),-2)':h='if(gte(iw,ih),-2,min(ih,{size}))',"
+                "format=yuvj420p", "-q:v", "3", os.path.join(part, "%06d.jpg"),
+            )  # fmt: skip
+            written = sorted(os.listdir(part))
+            if number == 0 or len(written) > len(names) or (len(written) == len(names) and tried.returncode == 0):
+                best, names, result = part, written, tried
+            if tried.returncode == 0 and written:
+                break
         frames = []
-        for index, name in enumerate(sorted(os.listdir(staging))):
+        for index, name in enumerate(names):
             time_sec = round(start + index / args.fps, 3)
             target = folder / f"{stem}_t{time_sec:09.3f}.jpg"
-            os.replace(f"{staging}/{name}", target)
-            frames.append({"file": str(target.relative_to(workspace.root)), "timeSec": time_sec})
+            os.replace(os.path.join(best, name), target)
+            frames.append({"file": target.relative_to(workspace.root).as_posix(), "timeSec": time_sec})
     if not frames:
         raise BridgeError("extraction_failed", f"No frames could be extracted: {tool_error(result)}")
 
@@ -1072,11 +1725,12 @@ def extract_photo(workspace, args, path, location):
     folder.mkdir(exist_ok=True)
     target = folder / f"{stem}.jpg"
     details = probe_photo(location, extension(path))
-    size = str(min(args.max_size, max(details["width"], details["height"])))
-    with photo_on_disk(location) as source:
-        result = run_tool("/usr/bin/sips", "-s", "format", "jpeg", "-Z", size, source, "--out", str(target), timeout=90)
-    if not target.exists():
-        raise BridgeError("extraction_failed", f"The photo could not be converted: {tool_error(result)}")
+    size = min(args.max_size, max(details["width"], details["height"]))
+    with tempfile.TemporaryDirectory(prefix=".partial-", dir=folder) as staging, photo_on_disk(location) as source:
+        converted = os.path.join(staging, "photo.jpg")
+        if not photo_to_jpeg(source, extension(path), converted, size):
+            raise BridgeError("extraction_failed", f"The photo could not be converted. {PHOTO_HELP}")
+        os.replace(converted, target)
 
     def change(status):
         entry = coverage_entry(status, args.device, path, 0)
@@ -1084,7 +1738,7 @@ def extract_photo(workspace, args, path, location):
         status["currentClip"] = entry["filename"]
 
     workspace.update_status(change, f"extract-frames {os.path.basename(path)}")
-    frame = {"file": str(target.relative_to(workspace.root)), "timeSec": 0}
+    frame = {"file": target.relative_to(workspace.root).as_posix(), "timeSec": 0}
     return {"ok": True, "framesDir": str(folder), "frameCount": 1, "percentScanned": 100, "frames": [frame], **details}
 
 
@@ -1130,6 +1784,10 @@ def cmd_set_status(args):
     workspace = Workspace(guess_workspace(args))
 
     def change(status):
+        if args.new_scan:
+            if args.state != "analyzing" or args.total is None or args.processed not in (None, 0):
+                raise BridgeError("invalid_progress", "--new-scan requires --state analyzing, --total and zero progress.")
+            status.update(coverage=[], processedClips=0, currentClip=None, phase=None, message=None)
         status["state"] = args.state
         for field, value in (
             ("phase", args.phase), ("message", args.message), ("agentName", args.agent),
@@ -1147,7 +1805,7 @@ def cmd_set_status(args):
     return workspace.update_status(change)
 
 
-def validate_item(raw, position, warnings):
+def validate_item(raw, position, warnings, auto_approve):
     where = f"items[{position}]"
 
     def need(field, kinds):
@@ -1170,7 +1828,7 @@ def validate_item(raw, position, warnings):
         "filename": os.path.basename(path),
         "kind": kind_of(path),
         "sizeBytes": need("sizeBytes", int),
-        "status": "ai_pick",
+        "status": "approved" if auto_approve else "ai_pick",
         "role": need("role", str),
         "reason": need("reason", str),
         "order": raw["order"] if isinstance(raw.get("order"), int) else position + 1,
@@ -1179,7 +1837,7 @@ def validate_item(raw, position, warnings):
     # Some audio, such as MIDI, has no readable duration.
     if item["kind"] == "video" or (item["kind"] == "audio" and raw.get("durationSec") is not None):
         item["durationSec"] = need("durationSec", (int, float))
-    if raw.get("status") not in (None, "ai_pick"):
+    if raw.get("status") not in (None, "ai_pick", item["status"]):
         warnings.append(f"{item['filename']}: status {raw['status']!r} ignored; only the user can set it, in Mosaic.")
     if not isinstance(raw.get("highlights", []), list):
         raise BridgeError("invalid_selection", f"{where}.highlights must be a list.")
@@ -1209,10 +1867,12 @@ def cmd_write_selection(args):
     raw_items = data.get("items") if isinstance(data, dict) else data
     if not isinstance(raw_items, list):
         raise BridgeError("invalid_selection", 'Expected {"items": [...]}.')
-    warnings = []
-    items = [validate_item(raw, position, warnings) for position, raw in enumerate(raw_items)]
+    warnings, auto_approve = [], effective_auto_approve(args, workspace)[0]
+    items = [validate_item(raw, position, warnings, auto_approve) for position, raw in enumerate(raw_items)]
     if len({item_key(item) for item in items}) != len(items):
         raise BridgeError("invalid_selection", "The same file appears more than once.")
+    if len({item["mediaId"] for item in items}) != len(items):
+        raise BridgeError("invalid_selection", "Use a distinct mediaId from list for each file.")
 
     with workspace.locked():
         previous = {item_key(item): item for item in workspace.read_selection()["items"]}
@@ -1228,7 +1888,7 @@ def cmd_write_selection(args):
                 if old["status"] == "removed_by_user":
                     warnings.append(f"{item['filename']}: the user removed this pick, so it stays removed.")
         # Decisions the user made in Mosaic survive an agent rewriting its own picks.
-        kept = [old for old in previous.values() if old.get("status") in USER_STATUSES]
+        kept = [old for old in previous.values() if old.get("status") in USER_STATUSES or old.get("userNote")]
         items.sort(key=lambda item: item["order"])
         next_order = max((item["order"] for item in items), default=0)
         for offset, old in enumerate(kept, start=1):
@@ -1237,7 +1897,10 @@ def cmd_write_selection(args):
     counts = {}
     for item in items + kept:
         counts[item["status"]] = counts.get(item["status"], 0) + 1
-    return {"ok": True, "itemCount": len(items) + len(kept), "byStatus": counts, "warnings": warnings}
+    return {
+        "ok": True, "autoApproved": auto_approve, "itemCount": len(items) + len(kept), "byStatus": counts,
+        "warnings": warnings,
+    }  # fmt: skip
 
 
 def file_sha256(path):
@@ -1264,7 +1927,7 @@ def copy_verified(location, destination, taken):
         stream, expected = open_source(location)
         with stream:
             if shutil.disk_usage(destination.parent).free < expected:
-                raise BridgeError("disk_full", f"{destination.name} needs {expected} bytes of free space on this Mac.")
+                raise BridgeError("disk_full", f"{destination.name} needs {expected} bytes of free space on this computer.")
             with open(partial, "xb") as file:
                 for chunk in iter(lambda: stream.read(COPY_CHUNK), b""):
                     file.write(chunk)
@@ -1327,7 +1990,7 @@ def cmd_pull_approved(args):
                 selection = workspace.read_selection()
                 for current in selection["items"]:
                     if item_key(current) == item_key(item):
-                        current["pulledLocalPath"] = str(target.relative_to(workspace.root))
+                        current["pulledLocalPath"] = target.relative_to(workspace.root).as_posix()
                         current["sha256"] = checksum
                 workspace.write_selection(selection)
             pulled.append({"filename": item["filename"], "path": str(target), "sizeBytes": size, "sha256": checksum})
@@ -1374,13 +2037,562 @@ def cmd_storage(args):
     for key, name in (("tempCache", "temp_cache"), ("selectedMedia", "selected_media"), ("outputs", "output")):
         size, count = measure(workspace.data / name)
         report[key] = {"path": str(workspace.data / name), "bytes": size, "itemCount": count}
-    state_files = [workspace.data / name for name in ("manifest.json", "selection.json", "status.json")]
+    state_files = [workspace.data / name for name in ("manifest.json", "selection.json", "status.json", "settings.json")]
     report["stateFilesBytes"] = sum(path.stat().st_size for path in state_files if path.is_file())
     report["totalLocalBytes"] = report["stateFilesBytes"] + sum(
         report[key]["bytes"] for key in ("tempCache", "selectedMedia", "outputs")
     )
     report["lastCleanedAt"] = workspace.read_status()["tempClearedAt"]
     return report
+
+
+# ---- Settings --------------------------------------------------------------------------------------
+
+
+def settings_app(args, workspace):
+    """The running Mosaic, if it has this workspace open. Its settings then belong to this project."""
+    app = running_app(args)
+    served = app.health.get("workspace") if app else None
+    return None if served and Path(served).resolve() != workspace.root else app
+
+
+def effective_auto_approve(args, workspace):
+    """(autoApprove, where it came from)."""
+    app = settings_app(args, workspace)
+    try:
+        value = app.settings()["autoApprove"] if app else None
+        if isinstance(value, bool):
+            return value, "bridge"
+    except (BridgeError, ValueError, KeyError, TypeError):
+        pass  # An older Mosaic without this setting.
+    value = workspace.read_settings().get("autoApprove")
+    return (value, "workspace") if isinstance(value, bool) else (True, "default")
+
+
+def cmd_settings(args):
+    workspace = Workspace(guess_workspace(args))
+    if args.auto_approve is None:
+        value, source = effective_auto_approve(args, workspace)
+        return {
+            "ok": True, "workspace": str(workspace.root), "os": os_id(), "autoApprove": value, "source": source,
+            "settingsPath": str(workspace.data / "settings.json"),
+        }  # fmt: skip
+    wanted, via, app = args.auto_approve in ("on", "true"), "file", settings_app(args, workspace)
+    if app:
+        try:
+            if app.save_settings({"autoApprove": wanted}).get("autoApprove") is wanted:
+                via = "bridge"
+        except (BridgeError, ValueError, AttributeError) as exc:
+            note(f"this Mosaic could not save the setting ({exc}); writing it to the workspace.")
+    with workspace.locked():
+        stored = workspace.read_settings()
+        if stored.get("autoApprove") is not wanted or "version" not in stored:
+            stored.update(version=stored.get("version", 1), autoApprove=wanted, updatedAt=now_iso(), updatedBy="agent")
+            workspace.write_json("settings.json", stored)
+    # The app rewrites config.json from memory, so change it only while no Mosaic runs.
+    if via == "file" and find_instance(workspace.root) is None:
+        path = config_dir() / "config.json"
+        config = read_json(path)
+        if isinstance(config.get("settings"), dict) and config["settings"].get("autoApprove") is not wanted:
+            config["settings"]["autoApprove"] = wanted
+            write_json_file(path, config, 0o600)
+    return {"ok": True, "autoApprove": wanted, "workspace": str(workspace.root), "updatedVia": via}
+
+
+# ---- Headless mode ---------------------------------------------------------------------------------
+
+
+def config_dir():
+    """Mosaic's own settings folder, the same as `dirs::config_dir()` in Rust."""
+    home = Path.home()
+    if os_id() == "macos":
+        base = home / "Library/Application Support"
+    elif os_id() == "windows":
+        base = Path(os.environ.get("APPDATA") or home / "AppData/Roaming")
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or "")
+        base = base if base.is_absolute() else home / ".config"
+    return base / "com.mosaic.desktop"
+
+
+def read_json(path):
+    try:
+        data = json.loads(Path(path).read_text("utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def mosaic_health(base):
+    """The /health answer of the Mosaic at a loopback address, or None. Sends no token."""
+    try:
+        parts = urlsplit(str(base or ""))
+        if parts.scheme != "http" or parts.hostname not in LOOPBACK:
+            return None
+        health = http_json(f"{base}/health", None, timeout=2)
+        # Another program may have taken over the port of a Mosaic that crashed.
+        ours = isinstance(health, dict) and health.get("ok") is True and health.get("bridgePort") == parts.port
+        return health if ours else None
+    except (BridgeError, ValueError):
+        return None
+
+
+def find_instance(root):
+    """The running Mosaic, or None. Files can be left over from a crash, so only /health proves it."""
+    places = [config_dir() / "instance.json"] + ([root / DATA_DIR / "bridge.json"] if root else [])
+    for info in map(read_json, places):
+        health = mosaic_health(info.get("baseUrl"))
+        if health:
+            pid = health.get("pid") or info.get("pid")
+            return {
+                # Versions from before headless mode report no mode.
+                "mode": health.get("mode") or info.get("mode") or "desktop",
+                "pid": pid if isinstance(pid, int) else None,
+                "baseUrl": info["baseUrl"],
+                "workspace": health.get("workspace") or info.get("workspace") or info.get("workspacePath"),
+            }
+    return None
+
+
+def pid_alive(pid):
+    if os_id() == "windows":  # os.kill(pid, 0) would end the process there.
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        synchronize, wait_timeout = 0x00100000, 0x102
+        handle = kernel32.OpenProcess(synchronize, False, pid)
+        if not handle:
+            return False
+        running = kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+        kernel32.CloseHandle(handle)
+        return running
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def wait_until(condition, seconds):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
+def headless_command():
+    """The command that runs Mosaic without a window."""
+    exe = ".exe" if os_id() == "windows" else ""
+    chosen = os.environ.get("MOSAIC_HEADLESS_BIN")
+    if chosen:
+        path = shutil.which(os.path.expanduser(chosen))
+        if not path:
+            raise BridgeError("headless_missing", f"MOSAIC_HEADLESS_BIN is not a program: {chosen}")
+        return [path, "--headless"] if Path(path).stem.lower() == "mosaic" else [path]
+    repo = Path(__file__).resolve().parent.parent  # Or the resources folder of an installed app.
+    target = repo / "src-tauri/target"
+    built = [target / build / f"mosaic-headless{exe}" for build in ("release", "debug")]
+    path = next((str(path) for path in built if os.access(path, os.X_OK)), None) or which("mosaic-headless")
+    if path:
+        return [path]
+    desktop = [target / build / f"mosaic{exe}" for build in ("release", "debug")]
+    desktop += [repo.parent / "MacOS/mosaic", repo / f"mosaic{exe}", Path("/Applications/Mosaic.app/Contents/MacOS/mosaic")]
+    if repo == Path("/usr/lib/Mosaic"):
+        desktop.append(Path("/usr/bin/mosaic"))
+    for path in desktop:
+        # An older build ignores --headless and would open a window.
+        if path.is_file() and os.access(path, os.X_OK) and b"mosaic-headless" in path.read_bytes():
+            return [str(path), "--headless"]
+    raise BridgeError(
+        "headless_missing",
+        "No Mosaic program with headless mode was found. Build it with: cargo build --release --no-default-features "
+        "--bin mosaic-headless --manifest-path src-tauri/Cargo.toml, or set MOSAIC_HEADLESS_BIN.",
+    )
+
+
+def headless_status(root):
+    found = find_instance(root)
+    nothing = {"mode": None, "pid": None, "baseUrl": None, "workspace": None}
+    return {"ok": True, "running": bool(found), **(found or nothing), "os": os_id()}
+
+
+def already_running(found):
+    process = f" (PID {found['pid']})" if found.get("pid") else ""
+    message = f"Mosaic is already running in {found['mode']} mode{process}. Only one instance may run at a time."
+    return {"ok": False, "error": "already_running", **found, "message": message}
+
+
+def headless_start(root):
+    found = find_instance(root)
+    if found:
+        return already_running(found)
+    workspace = Workspace(root)
+    command = [*headless_command(), "--workspace", str(workspace.root)]
+    if os_id() == "windows":
+        detached = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
+    else:
+        detached = {"start_new_session": True}
+    # A file rather than a pipe: Mosaic keeps running, and may keep logging, after this command ends.
+    handle, log = tempfile.mkstemp(prefix="mosaic-headless-", suffix=".log")
+    try:
+        with os.fdopen(handle, "wb") as output:
+            process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=output, stderr=output, cwd=workspace.root, **detached
+            )
+
+        def ready():
+            nonlocal found
+            found = find_instance(workspace.root)
+            return found or process.poll() is not None
+
+        wait_until(ready, 15)
+        lines = Path(log).read_text("utf-8", "replace").strip().splitlines()
+    except OSError as exc:
+        raise BridgeError("headless_failed", f"Could not start {command[0]}: {exc.strerror}") from exc
+    finally:
+        try:
+            os.unlink(log)
+        except OSError:
+            pass  # Windows keeps a file that is in use.
+    if found and found["pid"] in (None, process.pid) and found["mode"] == "headless":
+        return {"ok": True, **found, "pid": process.pid, "workspace": str(workspace.root)}
+    if found and found["pid"] not in (None, process.pid):
+        wait_until(lambda: process.poll() is not None, 3)  # Another start won the race; this one gives up by itself.
+    exited = process.poll() is not None
+    if not exited:
+        process.terminate()
+    if found and found["pid"] not in (None, process.pid):
+        return already_running(found)
+    if not exited:
+        raise BridgeError("headless_failed", f"{command[0]} did not start headless mode within 15 seconds.")
+    for line in reversed(lines):  # Mosaic explains a refused start in one line of JSON.
+        try:
+            answer = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(answer, dict) and answer.get("ok") is False:
+            details = {key: answer[key] for key in ("mode", "pid", "baseUrl", "workspace") if key in answer}
+            reason = str(answer.get("message") or "Mosaic refused to start.")
+            return {"ok": False, "error": str(answer.get("error") or "headless_failed"), **details, "message": redact(reason)}
+    reason = " / ".join(lines[-2:]) or f"exit code {process.returncode}"
+    raise BridgeError("headless_failed", f"Mosaic headless mode ended at once: {reason}")
+
+
+def headless_stop(root):
+    found = find_instance(root)
+    if not found:
+        return {"ok": True, "stopped": False, "message": "Mosaic headless mode is not running."}
+    if found["mode"] != "headless":
+        message = "Mosaic is running in desktop UI mode. Close the desktop window instead."
+        return {"ok": False, "error": "desktop_mode", "message": message}
+    pid, base = found["pid"], found["baseUrl"]
+    folders = [Path(folder) for folder in (found["workspace"], root) if folder]
+    bridges = [read_json(folder / DATA_DIR / "bridge.json") for folder in folders]
+    token = next((bridge.get("token") for bridge in bridges if bridge.get("baseUrl") == base), None)
+
+    def stopped():
+        return not pid_alive(pid) if pid else mosaic_health(base) is None
+
+    try:
+        http_open(f"{base}/api/shutdown", token, timeout=8, data={}).close()
+        asked = True
+    except BridgeError as exc:
+        note(f"Mosaic did not accept the shutdown request ({exc}).")
+        asked = False
+    if not wait_until(stopped, 8 if asked else 0):
+        if pid:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass  # It ended just now, or belongs to another user.
+        if not wait_until(stopped, 5):
+            return {"ok": False, "error": "stop_failed", "pid": pid, "message": "Mosaic headless mode is still running."}
+    return {"ok": True, "stopped": True, "pid": pid}
+
+
+def cmd_headless(args):
+    return {"status": headless_status, "start": headless_start, "stop": headless_stop}[args.action](guess_workspace(args))
+
+
+# ---- Tool check ------------------------------------------------------------------------------------
+
+PACKAGE_MANAGERS = {
+    "macos": {"brew": "brew"},
+    "linux": {"apt-get": "apt", "dnf": "dnf", "pacman": "pacman", "zypper": "zypper", "brew": "brew"},
+    "windows": {"winget": "winget", "choco": "choco"},
+}
+INSTALL = {
+    "brew": "brew install {}",
+    "apt": "sudo apt-get install -y {}",
+    "dnf": "sudo dnf install -y {}",
+    "pacman": "sudo pacman -S --needed --noconfirm {}",
+    "zypper": "sudo zypper install -y {}",
+    "winget": "winget install -e --id {}",
+    "choco": "choco install -y {}",
+}
+UV_SCRIPT = "$ curl -LsSf https://astral.sh/uv/install.sh | sh"
+# Fedora's own ffmpeg-free cannot decode the HEVC video that iPhones record.
+RPM_FUSION_FFMPEG = (
+    "$ sudo dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm "
+    "&& sudo dnf install -y --allowerasing ffmpeg"
+)
+IPHONE_TOOL = "uv tool install pymobiledevice3==11.84.0 --with starlette --with uvicorn"
+# Package names per package manager. "$" starts a complete command; "*" is for every other manager.
+PACKAGES = {
+    "ffmpeg": {
+        "brew": "ffmpeg", "apt": "ffmpeg", "dnf": RPM_FUSION_FFMPEG, "pacman": "ffmpeg", "zypper": "ffmpeg",
+        "winget": "Gyan.FFmpeg", "choco": "ffmpeg",
+    },
+    "python3": {
+        "brew": "python", "apt": "python3", "dnf": "python3", "pacman": "python", "zypper": "python3",
+        "winget": "Python.Python.3.13", "choco": "python",
+    },
+    "uv": {
+        "brew": "uv", "apt": UV_SCRIPT, "dnf": "uv", "pacman": "uv", "zypper": UV_SCRIPT, "winget": "astral-sh.uv",
+        "choco": "uv",
+    },
+    "pymobiledevice3": {"*": f"$ {IPHONE_TOOL}"},
+    "usbmuxd": {"apt": "usbmuxd", "dnf": "usbmuxd", "pacman": "usbmuxd", "zypper": "usbmuxd"},
+    "adb": {
+        "brew": "$ brew install --cask android-platform-tools", "apt": "adb", "dnf": "android-tools",
+        "pacman": "android-tools", "zypper": "android-tools", "winget": "Google.PlatformTools", "choco": "adb",
+    },
+    "mtp-detect": {
+        "brew": "libmtp", "apt": "mtp-tools", "dnf": "libmtp-examples", "pacman": "libmtp", "zypper": "mtp-tools",
+    },
+    "mosaic-iccore": {"*": "$ swift build -c release --package-path helpers/iccore"},
+    "imagemagick": {
+        "brew": "imagemagick", "apt": "imagemagick", "dnf": "ImageMagick ImageMagick-heic", "pacman": "imagemagick libheif",
+        "zypper": "ImageMagick", "winget": "ImageMagick.ImageMagick", "choco": "imagemagick",
+    },
+    "heif-convert": {"brew": "libheif", "apt": "libheif-examples", "dnf": "libheif-tools", "pacman": "libheif"},
+    "whisper": {"brew": "whisper-cpp", "*": "$ uv tool install openai-whisper"},
+    "sox": {
+        "brew": "sox", "apt": "sox", "dnf": "sox", "pacman": "sox", "zypper": "sox", "winget": "ChrisBagwell.SoX",
+        "choco": "sox.portable",
+    },
+    "fc-list": {
+        "brew": "fontconfig", "apt": "fontconfig", "dnf": "fontconfig", "pacman": "fontconfig", "zypper": "fontconfig",
+    },
+    "yt-dlp": {"brew": "yt-dlp", "winget": "yt-dlp.yt-dlp", "choco": "yt-dlp", "*": "$ uv tool install yt-dlp"},
+    "exiftool": {
+        "brew": "exiftool", "apt": "libimage-exiftool-perl", "dnf": "perl-Image-ExifTool",
+        "pacman": "perl-image-exiftool", "zypper": "exiftool", "winget": "OliverBetz.ExifTool", "choco": "exiftool",
+    },
+}  # fmt: skip
+FFMPEG_FILTERS = ("drawtext", "subtitles", "ass", "tonemap", "zscale", "loudnorm", "silencedetect", "ebur128")
+
+
+def package_manager():
+    """The first one installed, or None."""
+    return next((name for program, name in PACKAGE_MANAGERS[os_id()].items() if which(program)), None)
+
+
+def pip_command(packages):
+    """Installs into the Python that runs this script, which is the one that has to import them."""
+    quoted = (lambda text: f'"{text}"') if os_id() == "windows" else shlex.quote
+    command = f"uv pip install --python {quoted(sys.executable)}"
+    in_venv = sys.prefix != sys.base_prefix
+    managed = Path(sysconfig.get_path("stdlib"), "EXTERNALLY-MANAGED").exists()
+    if not in_venv and (managed or not os.access(sysconfig.get_path("purelib"), os.W_OK)):
+        # The system owns that Python. The user's own package folder needs neither sudo nor overrides.
+        command += f" --target {quoted(site.getusersitepackages())}"
+    return f"{command} {packages}"
+
+
+def install_command(tool, manager=None):
+    """A command to paste on this system, or None when there is no known package."""
+    if tool in ("pillow", "pillow_heif"):
+        return pip_command("pillow" if tool == "pillow" else "pillow pillow-heif")
+    # Without a package manager, macOS and Windows still have an obvious one to recommend.
+    manager = manager or package_manager() or {"macos": "brew", "windows": "winget"}.get(os_id())
+    names = PACKAGES.get("ffmpeg" if tool == "ffprobe" else tool, {})
+    package = names.get(manager) or names.get("*")
+    if not package:
+        return None
+    command = package[2:] if package.startswith("$ ") else INSTALL[manager].format(package)
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    return command.replace("sudo ", "") if is_root and not which("sudo") else command  # Containers have no sudo.
+
+
+def tool_version(path, *arguments):
+    """The first version number a tool prints, on either stream."""
+    try:
+        result = subprocess.run(
+            [path, *arguments], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15,
+            **tool_options(),
+        )  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(r"\d+(?:\.\d+)+[\w.+-]*", result.stdout.decode("utf-8", "replace"))
+    return match.group() if match else None
+
+
+def iphone_modules():
+    """(interpreter, pymobiledevice3 version, missing modules)."""
+    script = (
+        "import json; from importlib.util import find_spec; from importlib.metadata import version\n"
+        "missing = [m for m in ('pymobiledevice3', 'starlette', 'uvicorn') if not find_spec(m)]\n"
+        "print(json.dumps([None if 'pymobiledevice3' in missing else version('pymobiledevice3'), missing]))"
+    )
+    for python in [*iphone_pythons(), sys.executable]:
+        out = try_tool([python, "-c", script], 30)
+        if out and (found := json.loads(out))[0]:
+            return python, *found
+    return None, None, ["pymobiledevice3", "starlette", "uvicorn"]
+
+
+def python_module(name):
+    """(path, version) of a module this interpreter can import."""
+    spec = importlib.util.find_spec(name)
+    if spec is None:
+        return None, None
+    try:
+        version = importlib.metadata.version({"PIL": "pillow", "pillow_heif": "pillow-heif"}[name])
+    except importlib.metadata.PackageNotFoundError:
+        version = None
+    return spec.origin, version
+
+
+def ffmpeg_capabilities():
+    """What this build of ffmpeg contains. A hardware encoder in the list still needs the matching hardware."""
+    ffmpeg = which("ffmpeg")
+    if not ffmpeg:
+        return {**dict.fromkeys(FFMPEG_FILTERS, False), "hevcDecode": False, "hwEncoders": []}
+
+    def names(kind):
+        out = (try_tool([ffmpeg, "-hide_banner", f"-{kind}"], 20) or b"").decode("utf-8", "replace")
+        return [fields[1] for line in out.splitlines() if len(fields := line.split()) > 2]
+
+    filters = set(names("filters"))
+    hardware = [name for name in names("encoders") if re.search(r"_(videotoolbox|vaapi|nvenc|qsv)$", name)]
+    available = {name: name in filters for name in FFMPEG_FILTERS}
+    return {**available, "hevcDecode": "hevc" in names("decoders"), "hwEncoders": hardware}
+
+
+def linux_distro():
+    try:
+        pairs = (line.split("=", 1) for line in Path("/etc/os-release").read_text("utf-8").splitlines() if "=" in line)
+        info = {key: value.strip("\"'") for key, value in pairs}
+    except OSError:
+        return None
+    return {"id": info.get("ID"), "name": info.get("PRETTY_NAME"), "version": info.get("VERSION_ID")}
+
+
+def cmd_check_tools(args):
+    system, manager = os_id(), package_manager()
+    iccore = Path(__file__).resolve().parent.parent / "helpers/iccore/.build/release/mosaic-iccore"
+    # (id, category, required, programs, version arguments or None when asking could touch a device, purpose)
+    programs = [
+        ("ffmpeg", "core", True, ("ffmpeg",), ("-version",), "Frames, audio and rendering"),
+        ("ffprobe", "core", True, ("ffprobe",), ("-version",), "Durations, sizes and codecs"),
+        ("uv", "deviceBridge", False, ("uv",), ("--version",), "Installs the Python tools"),
+        ("adb", "deviceBridge", False, ("adb",), ("version",), "Android phones"),
+        ("imagemagick", "editing", False, ("magick",) if system == "windows" else ("magick", "convert"), ("-version",),
+         "HEIC and RAW photos, title cards"),
+        ("whisper", "editing", False, ("whisper-cli", "whisper"), None, "Transcription"),
+        ("sox", "editing", False, ("sox",), ("--version",), "Audio cleanup"),
+        ("yt-dlp", "editing", False, ("yt-dlp",), ("--version",), "Reference videos and music"),
+        ("exiftool", "editing", False, ("exiftool",), ("-ver",), "Photo and video metadata"),
+    ]  # fmt: skip
+    if system == "linux":
+        programs.append(("usbmuxd", "deviceBridge", False, ("usbmuxd",), ("--version",), "USB connection to iPhones"))
+    if system != "windows":  # Windows has its own MTP and fonts, and Pillow covers HEIC there.
+        programs += [
+            ("mtp-detect", "deviceBridge", False, ("mtp-detect",), None, "Android phones without USB debugging"),
+            ("heif-convert", "editing", False, ("heif-convert", "heif-dec"), None, "HEIC photos"),
+            ("fc-list", "editing", False, ("fc-list",), ("--version",), "Finds fonts for titles and subtitles"),
+        ]
+    if system == "macos":
+        programs.append(("sips", "editing", False, ("sips",), ("--version",), "HEIC and RAW photos; part of macOS"))
+
+    def row(tool, category, required, path, version, purpose, command):
+        return {
+            "id": tool, "category": category, "required": required, "installed": bool(path), "path": path or None,
+            "version": version, "installCommand": command, "purpose": purpose,
+        }  # fmt: skip
+
+    def check(spec):
+        tool, category, required, names, version, purpose = spec
+        path = next((path for path in map(which, names) if path), None)
+        found = tool_version(path, *version) if path and version else None
+        return row(tool, category, required, path, found, purpose, install_command(tool, manager))
+
+    with ThreadPoolExecutor(8) as pool:
+        rows, iphone, capabilities = pool.map(check, programs), pool.submit(iphone_modules), pool.submit(ffmpeg_capabilities)
+        tools, (python, version, missing), capabilities = list(rows), iphone.result(), capabilities.result()
+    tools.append(row("python3", "core", True, sys.executable, platform.python_version(), "Runs media-bridge",
+                     install_command("python3", manager)))  # fmt: skip
+    iphone = row("pymobiledevice3", "deviceBridge", False, python if not missing else None, version, "iPhones and iPads",
+                 IPHONE_TOOL.replace("install ", "install --force ", 1) if python and missing else IPHONE_TOOL)  # fmt: skip
+    tools.append({**iphone, "missingModules": missing})
+    if system == "macos":
+        path = str(iccore) if os.access(iccore, os.X_OK) else None
+        tools.append(row("mosaic-iccore", "deviceBridge", False, path, None, "Tells whether an iPhone is locked",
+                         install_command("mosaic-iccore")))  # fmt: skip
+    for tool, module, purpose in (("pillow", "PIL", "Photos and title cards"), ("pillow_heif", "pillow_heif", "HEIC photos")):
+        path, version = python_module(module)
+        tools.append(row(tool, "editing", False, path, version, purpose, install_command(tool)))
+    # openSUSE has no package for it, and Pillow or ImageMagick do the same.
+    tools = [tool for tool in tools if tool["id"] != "heif-convert" or tool["installed"] or tool["installCommand"]]
+    order = {"core": 0, "deviceBridge": 1, "editing": 2}
+    tools.sort(key=lambda tool: order[tool["category"]])
+
+    absent = [tool for tool in tools if not tool["installed"]]
+    has_uv = any(tool["id"] == "uv" and tool["installed"] for tool in tools)
+
+    def commands(category, required=False):
+        chosen = [t["installCommand"] for t in absent if (t["required"] if required else t["category"] == category and not t["required"])]
+        if not has_uv and any(command and command.startswith("uv ") for command in chosen):
+            chosen.insert(0, install_command("uv", manager))
+        return [command for command in dict.fromkeys(chosen) if command]
+
+    recommended, warnings = commands("editing"), []
+    if which("ffmpeg"):
+        lacking = [name for name in ("drawtext", "subtitles") if not capabilities[name]]
+        if lacking:
+            fix = "Install a full build of FFmpeg, or draw text as images and overlay them."
+            if system == "macos":
+                fix = "Homebrew's ffmpeg-full has them. Run it by its own path: $(brew --prefix ffmpeg-full)/bin/ffmpeg."
+                if not any(os.path.exists(f"{prefix}/opt/ffmpeg-full/bin/ffmpeg") for prefix in ("/opt/homebrew", "/usr/local")):
+                    recommended.insert(0, "brew install ffmpeg-full")
+            warnings.append(f"This FFmpeg cannot use {' or '.join(lacking)}. {fix}")
+        if not capabilities["hevcDecode"]:
+            warnings.append("This FFmpeg cannot decode HEVC, the format most iPhones record in.")
+            if manager == "dnf":
+                recommended.insert(0, install_command("ffmpeg", manager))
+    if manager is None:
+        advice = {"macos": "Install Homebrew from https://brew.sh first.", "windows": "Install App Installer (winget) first."}
+        warnings.append(f"No supported package manager was found. {advice.get(system, 'Install the missing tools by hand.')}")
+    by_hand = [tool["id"] for tool in absent if not tool["installCommand"]]
+    if manager and by_hand:
+        warnings.append(f"No {manager} package is known for: {', '.join(by_hand)}. Install them another way if you need them.")
+    machine = platform.machine()
+    return {
+        "ok": True,
+        "os": system,
+        "arch": {"AMD64": "x86_64", "ARM64": "arm64"}.get(machine, machine),
+        "distro": linux_distro() if system == "linux" else None,
+        "packageManager": manager,
+        "requiredReady": not any(tool["required"] for tool in absent),
+        "missingRequired": [tool["id"] for tool in absent if tool["required"]],
+        "missingOptional": [tool["id"] for tool in absent if not tool["required"]],
+        "ffmpegCapabilities": capabilities,
+        "tools": tools,
+        "installCommands": {
+            "required": commands(None, required=True),
+            "recommendedEditing": recommended,
+            "deviceBridges": commands("deviceBridge"),
+        },
+        "warnings": warnings,
+    }
 
 
 # ---- Command line ----------------------------------------------------------------------------------
@@ -1401,8 +2613,8 @@ def build_parser():
     parser = JsonParser(prog="media-bridge", description="Read-only device media access for AI agents. Prints JSON.")
     commands = parser.add_subparsers(dest="command", required=True, parser_class=JsonParser)
 
-    def add(name, handler, help_text, clip=False):
-        command = commands.add_parser(name, parents=[common], help=help_text, description=help_text)
+    def add(name, handler, help_text, clip=False, aliases=()):
+        command = commands.add_parser(name, aliases=aliases, parents=[common], help=help_text, description=help_text)
         command.set_defaults(handler=handler)
         if clip:
             command.add_argument("--device", required=True)
@@ -1432,19 +2644,31 @@ def build_parser():
     status.add_argument("--processed", type=int)
     status.add_argument("--total", type=int)
     status.add_argument("--current", help="filename being worked on")
-    selection = add("write-selection", cmd_write_selection, "Publish your picks to Mosaic for review")
+    status.add_argument("--new-scan", action="store_true", help="Start fresh coverage for a new scope. Requires --state analyzing --total N.")
+    selection = add("write-selection", cmd_write_selection, "Publish your picks to Mosaic")
     selection.add_argument("--file", default="-", help="JSON file, or - for stdin")
-    add("pull-approved", cmd_pull_approved, "Copy user-approved files into .mosaic/selected_media/ with SHA-256")
+    add("pull-approved", cmd_pull_approved, "Copy approved files into .mosaic/selected_media/ with SHA-256")
     add("clean-temp", cmd_clean_temp, "Empty .mosaic/temp_cache/")
-    add("storage", cmd_storage, "Show how much this workspace stores on the Mac")
+    add("storage", cmd_storage, "Show how much this workspace stores on this computer")
+    add("check-tools", cmd_check_tools, "Check editing and device tools, with install commands", aliases=["doctor"])
+    settings = add("settings", cmd_settings, "Show or change whether picks are approved automatically")
+    settings.add_argument("--auto-approve", type=str.lower, choices=("on", "off", "true", "false"), help="change it only when the user asks")
+    headless = add("headless", cmd_headless, "Run Mosaic without a window")
+    headless.add_argument("action", choices=("status", "start", "stop"))
     return parser
 
 
 def emit(data):
-    print(json.dumps(data, indent=2, ensure_ascii=False))
+    try:
+        print(json.dumps(data, indent=2, ensure_ascii=False), flush=True)
+    except BrokenPipeError:
+        # A consumer such as head closed early. Do not turn a successful update into a traceback.
+        sys.stdout = None
 
 
 def main():
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")  # Windows defaults to a legacy code page.
     args = build_parser().parse_args()
     try:
         result = args.handler(args)

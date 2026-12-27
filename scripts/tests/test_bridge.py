@@ -1,15 +1,21 @@
 #!/usr/bin/env python3
 """End-to-end tests for iphone_afc_helper.py and media-bridge. Run: python3 scripts/tests/test_bridge.py
 
-Needs macOS, ffmpeg and the pymobiledevice3 tool environment; no phone. See fake_iphone.py.
+Needs macOS or Linux, ffmpeg and the pymobiledevice3 tool environment; no phone. See fake_iphone.py. On Linux the HEIC
+checks also need ImageMagick or libheif, and are left out without them. Name classes to run them side by side:
+python3 scripts/tests/test_bridge.py HelperServer
 """
 
 import ast
 import hashlib
 import http.client
+import importlib.util
 import json
 import os
 import re
+import shutil
+import signal
+import site
 import stat
 import subprocess
 import sys
@@ -18,15 +24,20 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from unittest import mock
 from urllib.parse import quote, unquote, urlsplit
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 HELPER = SCRIPTS / "iphone_afc_helper.py"
 FAKE = SCRIPTS / "tests" / "fake_iphone.py"
 BRIDGE = SCRIPTS / "media-bridge"
-PYTHON = os.path.expanduser("~/.local/share/uv/tools/pymobiledevice3/bin/python")
+UV_TOOLS = os.environ.get("UV_TOOL_DIR") or os.path.expanduser("~/.local/share/uv/tools")
+PYTHON = f"{UV_TOOLS}/pymobiledevice3/bin/python"
+MACOS = sys.platform == "darwin"
 MOV, HEIC = "DCIM/100APPLE/IMG_0001.MOV", "DCIM/100APPLE/IMG_0001.HEIC"
 PORTRAIT, SHORT = "DCIM/101APPLE/IMG_0001.MOV", "DCIM/101APPLE/IMG_0003.MP4"
 AAE, SONG, MEMO = "DCIM/100APPLE/IMG_0001.AAE", "DCIM/102MIXED/song.mp3", "DCIM/102MIXED/Memos/memo.wav"
@@ -39,6 +50,18 @@ def ffmpeg(*args):
     subprocess.run(["ffmpeg", "-v", "error", "-y", *map(str, args)], check=True)
 
 
+def load_bridge():
+    """media-bridge as a module, to try the rules of systems other than this one."""
+    loader = SourceFileLoader("media_bridge", str(BRIDGE))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("media_bridge", loader))
+    with mock.patch.object(sys, "dont_write_bytecode", True):
+        loader.exec_module(module)
+    return module
+
+
+bridge = load_bridge()
+
+
 def tree_state(root):
     return {str(p): (p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(Path(root).rglob("*"))}
 
@@ -47,7 +70,53 @@ def folder_bytes(root, folder, junk=(".hidden.JPG", "IMG_0001.THM", ".DS_Store",
     return sum(p.stat().st_size for p in (Path(root) / folder).rglob("*") if p.is_file() and p.name not in junk)
 
 
+@cache
+def hevc_encoder():
+    """(options, codec) of the best encoder that works here. A listed hardware encoder may lack the hardware."""
+    choices = (
+        (["-c:v", "hevc_videotoolbox", "-tag:v", "hvc1"], "hevc"),
+        (["-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error", "-tag:v", "hvc1"], "hevc"),
+        (["-c:v", "libx264", "-preset", "ultrafast"], "h264"),
+    )
+    for options, codec in choices:
+        test = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:d=0.1", *options, "-f", "null", "-"]
+        if subprocess.run(test, capture_output=True).returncode == 0:
+            return options, codec
+    raise unittest.SkipTest("ffmpeg has no H.264 or HEVC encoder")
+
+
+def make_heic(source, target):
+    """Whether this computer can write the photo and read it back."""
+    commands = (["sips", "-s", "format", "heic", source, "--out", target], ["heif-enc", source, "-o", target], ["magick", source, target])
+    for command in commands:
+        if shutil.which(command[0]) and subprocess.run(list(map(str, command)), capture_output=True).returncode == 0:
+            break
+    readable = bridge.photo_size(str(target), "heic") is not None
+    if not readable:
+        target.write_bytes(b"no HEIC encoder")
+    return readable
+
+
+@cache
+def phone_template():
+    """The simulated phone, encoded once per run. Each test class gets its own copy."""
+    scratch = tempfile.TemporaryDirectory()
+    unittest.addModuleCleanup(scratch.cleanup)
+    root = Path(scratch.name) / "phone"
+    root.mkdir()
+    return root, encode_phone(root)
+
+
 def make_phone(root):
+    global HEIC_WORKS
+    template, HEIC_WORKS = phone_template()
+    shutil.copytree(template, root)
+
+
+HEIC_WORKS = False
+
+
+def encode_phone(root):
     a, b = root / "DCIM/100APPLE", root / "DCIM/101APPLE"
     a.mkdir(parents=True)
     b.mkdir()
@@ -55,12 +124,12 @@ def make_phone(root):
     ffmpeg("-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=20,format=yuv420p,geq=lum='16+10*T':cb=128:cr=128",
            "-f", "lavfi", "-i", "sine=d=20", "-c:v", "libx264", "-qp", "1", "-c:a", "aac", a / "IMG_0001.MOV")
     ffmpeg("-f", "lavfi", "-i", "testsrc2=s=4032x3024", "-frames:v", "1", root / "x.jpg")
-    subprocess.run(["sips", "-s", "format", "heic", root / "x.jpg", "--out", a / "IMG_0001.HEIC"], check=True, capture_output=True)
+    heic_works = make_heic(root / "x.jpg", a / "IMG_0001.HEIC")
     (root / "x.jpg").unlink()
     ffmpeg("-f", "lavfi", "-i", "testsrc2=s=300x200", "-frames:v", "1", a / "small.png")
     for sidecar in ("IMG_0001.AAE", "IMG_0001.THM", ".hidden.JPG"):
         (a / sidecar).write_bytes(b"x")
-    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=60:d=3", "-c:v", "hevc_videotoolbox", "-b:v", "60M", "-tag:v", "hvc1", root / "t.mov")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=s=3840x2160:r=60:d=3", *hevc_encoder()[0], "-b:v", "60M", root / "t.mov")
     ffmpeg("-display_rotation", "90", "-i", root / "t.mov", "-c", "copy", b / "IMG_0001.MOV")
     (root / "t.mov").unlink()
     ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=0.5", b / "IMG_0003.MP4")
@@ -72,6 +141,7 @@ def make_phone(root):
     (mixed / "README").write_bytes(b"no extension")
     for junk in (".DS_Store", "Thumbs.db"):
         (mixed / junk).write_bytes(b"junk")
+    return heic_works
 
 
 class Server:
@@ -199,6 +269,7 @@ class HelperServer(PhoneCase):
         devices = {d["id"]: d for d in self.server.json("/devices")}
         self.assertEqual({k: v["status"] for k, v in devices.items()}, {"iphone:GOOD": "ready", "iphone:LOCK": "locked", "iphone:TRUST": "locked"})
         self.assertIn("Trust This Computer", devices["iphone:TRUST"]["statusMessage"])
+        self.assertEqual(devices["iphone:GOOD"]["protocol"], "AFC + ImageCaptureCore" if MACOS else "AFC (USB)")
         self.assertEqual(devices["iphone:GOOD"]["itemCount"], FILE_COUNT)
         self.assertEqual(devices["iphone:GOOD"]["totalBytes"], folder_bytes(self.phone, "DCIM"))
         self.assertEqual(self.server.request("GET", "/devices/LOCK/folders")[0].status, 423)
@@ -300,12 +371,15 @@ class HelperServer(PhoneCase):
         with tempfile.NamedTemporaryFile(suffix=".jpg") as file:
             file.write(data)
             file.flush()
-            out = subprocess.run(["sips", "-g", "pixelWidth", "-g", "pixelHeight", file.name], capture_output=True, text=True).stdout
-        return tuple(map(int, re.findall(r"pixel\w+: (\d+)", out)))
+            command = ["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", file.name]
+            out = subprocess.run(command, capture_output=True, text=True).stdout
+        return tuple(map(int, out.strip().split(",")))
 
     def test_thumbnails(self):
         leftovers = set(Path(tempfile.gettempdir()).glob("mosaic-*-*/in.*"))
         for path, expected in ((HEIC, (480, 360)), ("DCIM/100APPLE/small.png", (300, 200)), (MOV, (480, 270)), (PORTRAIT, (480, 854)), (SHORT, (480, 270))):
+            if path == HEIC and not HEIC_WORKS:
+                continue
             started = time.monotonic()
             response, body = self.server.request("GET", f"/devices/GOOD/thumb?path={path}")
             self.assertEqual((response.status, response.headers["Content-Type"]), (200, "image/jpeg"), body[:200])
@@ -315,10 +389,13 @@ class HelperServer(PhoneCase):
 
     def test_probe(self):
         info = self.server.json(f"/devices/GOOD/probe?path={PORTRAIT}")
-        self.assertEqual((info["width"], info["height"], info["fps"], info["codec"]), (2160, 3840, 60.0, "hevc"))
+        self.assertEqual((info["width"], info["height"], info["fps"], info["codec"]), (2160, 3840, 60.0, hevc_encoder()[1]))
         self.assertEqual((info["orientation"], info["is4k"], round(info["durationSec"])), ("vertical", True, 3))
-        photo = self.server.json(f"/devices/GOOD/probe?path={HEIC}")
-        self.assertEqual((photo["width"], photo["height"]), (4032, 3024))
+        photo = self.server.json("/devices/GOOD/probe?path=DCIM/100APPLE/small.png")
+        self.assertEqual((photo["width"], photo["height"], photo["orientation"]), (300, 200, "horizontal"))
+        if HEIC_WORKS:
+            photo = self.server.json(f"/devices/GOOD/probe?path={HEIC}")
+            self.assertEqual((photo["width"], photo["height"]), (4032, 3024))
         listed = self.server.json("/devices/GOOD/media?folder=DCIM/101APPLE")
         self.assertEqual(next(i for i in listed if i["relativePath"] == PORTRAIT)["height"], 3840)
 
@@ -391,16 +468,26 @@ class Reconnect(PhoneCase):
 
 class BridgeCli(PhoneCase):
     device = "iphone:GOOD"
+    settings_source = None  # MosaicAppMode asks the app.
 
     def setUp(self):
         self.ws = Path(tempfile.mkdtemp(dir=self.base))
         self.data = self.ws / ".mosaic"
+        self.home = Path(tempfile.mkdtemp(prefix="home-", dir=self.base))  # Keeps the real Mosaic settings out of reach.
+
+    def config_dir(self):
+        folder = self.home / ("Library/Application Support" if MACOS else ".config") / "com.mosaic.desktop"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
 
     def run_cli(self, *args, stdin=None, code=0, cwd=None, **env):
+        environment = {key: value for key, value in os.environ.items() if key not in ("XDG_CONFIG_HOME", "MOSAIC_WORKSPACE")}
+        environment.update(HOME=str(self.home), UV_TOOL_DIR=UV_TOOLS, PYTHONUSERBASE=site.getuserbase())
         result = subprocess.run(
             [sys.executable, str(BRIDGE), *map(str, args)], input=stdin, capture_output=True, text=True, cwd=cwd or self.ws,
-            env={**os.environ, "MOSAIC_AFC_HELPER": str(FAKE), "FAKE_ROOT": str(self.phone), **env},
+            env={**environment, "MOSAIC_AFC_HELPER": str(FAKE), "FAKE_ROOT": str(self.phone), **env},
         )
+        self.stderr = result.stderr
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         return json.loads(result.stdout)
@@ -415,6 +502,9 @@ class BridgeCli(PhoneCase):
         items = {i["relativePath"]: i for i in self.run_cli("list", "--device", self.device)}
         picks = [{**items[p], "durationSec": 3, "role": "Hook", "reason": "Good light", **extra} for p in paths]
         return self.run_cli("write-selection", "--workspace", self.ws, stdin=json.dumps({"items": picks}), code=code)
+
+    def auto_approve(self, value):
+        return self.run_cli("settings", "--workspace", self.ws, "--auto-approve", value)
 
     def decide(self, **statuses):
         selection = json.loads((self.data / "selection.json").read_text())
@@ -432,7 +522,12 @@ class BridgeCli(PhoneCase):
         self.assertEqual(len(videos), 2)
         info = self.run_cli("metadata", "--device", self.device, "--path", PORTRAIT)
         self.assertEqual((info["height"], info["orientation"]), (3840, "vertical"))
-        self.assertEqual(self.run_cli("metadata", "--device", self.device, "--path", HEIC)["width"], 4032)
+        for item in [*videos, info]:
+            self.assertNotIn("thumbUrl", item)
+            self.assertNotIn("streamUrl", item)
+            self.assertNotIn("token=", json.dumps(item))
+        if HEIC_WORKS:
+            self.assertEqual(self.run_cli("metadata", "--device", self.device, "--path", HEIC)["width"], 4032)
         song = self.run_cli("metadata", "--device", self.device, "--path", SONG)
         self.assertEqual((song["kind"], song["codec"], round(song["durationSec"]), "width" in song), ("audio", "mp3", 4, False))
         document = self.run_cli("metadata", "--device", self.device, "--path", PDF)
@@ -475,7 +570,9 @@ class BridgeCli(PhoneCase):
             self.assertEqual(self.clip(command, path, code=1)["error"], "unsupported_type")
 
     def test_same_name_clips_do_not_mix(self):
-        dirs = [self.clip("extract-frames", path, "--fps", 1)["framesDir"] for path in (MOV, HEIC, PORTRAIT)]
+        if not HEIC_WORKS:
+            self.skipTest("nothing here can write a HEIC")
+        dirs = [self.clip("extract-frames", path, "--fps", 1)["framesDir"] for path in (MOV, "DCIM/100APPLE/IMG_0001.HEIC", PORTRAIT)]
         self.assertEqual(len(set(dirs)), 3)
         self.assertTrue(dirs[0].endswith("/.mosaic/temp_cache/frames/IMG_0001"))
         self.assertEqual([c["percentScanned"] for c in self.status()["coverage"]], [100, 100, 100])
@@ -483,21 +580,87 @@ class BridgeCli(PhoneCase):
         self.run_cli("set-status", "--workspace", self.ws, "--state", "analyzing", "--processed", 3, "--total", 6)
         self.assertEqual((self.status()["coveragePercent"], self.status()["skippedSegments"], self.status()["progressPercent"]), (50, 3, 50))
 
+    def test_new_scan_does_not_inherit_coverage_or_clear_picks(self):
+        self.clip("extract-frames", SHORT)
+        self.select(SHORT)
+        before = (self.data / "selection.json").read_bytes()
+        self.assertEqual(self.status()["coveragePercent"], 100)
+        cmd = ["set-status", "--workspace", self.ws, "--state", "analyzing", "--total", 2]
+        self.assertEqual(self.run_cli(*cmd)["coveragePercent"], 50)
+        self.assertEqual(self.run_cli(*cmd, "--new-scan", "--processed", 1, code=1)["error"], "invalid_progress")
+        self.assertEqual(len(self.status()["coverage"]), 1)
+        status = self.run_cli(*cmd, "--new-scan")
+        self.assertEqual((status["coverage"], status["coveragePercent"], status["skippedSegments"]), ([], 0, 2))
+        self.assertEqual((self.data / "selection.json").read_bytes(), before)
+
     def test_sparse_sampling_is_not_coverage(self):
         result = self.clip("extract-frames", MOV, "--fps", 0.1)
         self.assertEqual(result["percentScanned"], 0)
         self.assertIn("warning", result)
 
     def test_agent_cannot_approve_and_user_decisions_survive(self):
+        self.auto_approve("off")
         result = self.select(MOV, PORTRAIT, SHORT, status="approved")
-        self.assertEqual(result["byStatus"], {"ai_pick": 3})
+        self.assertEqual((result["byStatus"], result["autoApproved"]), ({"ai_pick": 3}, False))
         self.assertEqual(len(result["warnings"]), 3)
         self.assertEqual(self.run_cli("pull-approved", "--workspace", self.ws)["pulled"], [])
         self.decide(DCIM_100APPLE_IMG_0001_MOV="approved", DCIM_101APPLE_IMG_0001_MOV="removed_by_user")
         result = self.select(PORTRAIT)
         self.assertEqual(result["byStatus"], {"approved": 1, "removed_by_user": 1})
 
+    def test_auto_approval_never_brings_back_a_removed_pick(self):
+        result = self.select(MOV, PORTRAIT, SHORT, status="approved")
+        self.assertEqual((result["autoApproved"], result["byStatus"], result["warnings"]), (True, {"approved": 3}, []))
+        self.decide(DCIM_101APPLE_IMG_0001_MOV="removed_by_user", DCIM_101APPLE_IMG_0003_MP4="added_by_user")
+        result = self.select(MOV, PORTRAIT, SHORT, HEIC)
+        self.assertEqual(result["byStatus"], {"approved": 2, "removed_by_user": 1, "added_by_user": 1})
+        self.assertIn("stays removed", result["warnings"][0])
+        result = self.select(HEIC, status="removed_by_user")
+        self.assertEqual(result["byStatus"], {"approved": 2, "removed_by_user": 1, "added_by_user": 1})
+        self.assertEqual(len(result["warnings"]), 1)
+        pulled = self.run_cli("pull-approved", "--workspace", self.ws)["pulled"]
+        self.assertNotIn(hashlib.sha256((self.phone / PORTRAIT).read_bytes()).hexdigest(), {item["sha256"] for item in pulled})
+        self.assertEqual(len(pulled), 3)
+
+    def test_turning_auto_approval_on_approves_pending_proposals_only_when_proposed_again(self):
+        self.auto_approve("off")
+        self.assertEqual(self.select(MOV, SHORT)["byStatus"], {"ai_pick": 2})
+        self.auto_approve("on")
+        self.assertEqual({i["status"] for i in json.loads((self.data / "selection.json").read_text())["items"]}, {"ai_pick"})
+        self.assertEqual(self.select(MOV, SHORT)["byStatus"], {"approved": 2})
+
+    def test_settings(self):
+        settings = lambda: self.run_cli("settings", "--workspace", self.ws)
+        path = self.data / "settings.json"
+        first = settings()
+        self.assertEqual((first["ok"], first["autoApprove"], first["os"]), (True, True, bridge.os_id()))
+        self.assertEqual((first["workspace"], first["settingsPath"]), (str(self.ws), str(path)))
+        self.assertEqual(first["source"], self.settings_source or "default")
+        self.assertFalse(path.exists(), "reading the setting writes nothing")
+        for word, value in (("off", False), ("on", True), ("FALSE", False), ("true", True)):
+            expected = {"ok": True, "autoApprove": value, "workspace": str(self.ws), "updatedVia": self.settings_source or "file"}
+            self.assertEqual(self.auto_approve(word), expected)
+            stored = json.loads(path.read_text())
+            self.assertEqual((stored["version"], stored["autoApprove"]), (1, value))
+            self.assertRegex(stored["updatedAt"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+            self.assertEqual((settings()["autoApprove"], settings()["source"]), (value, self.settings_source or "workspace"))
+        self.assertEqual(self.run_cli("settings", "--auto-approve", "maybe", code=2)["error"], "usage")
+
+    def test_new_proposal_keeps_a_pending_pick_with_a_user_note(self):
+        self.auto_approve("off")
+        self.select(MOV, SHORT)
+        path = self.data / "selection.json"
+        fixture = json.loads(path.read_text())
+        fixture["items"][0]["userNote"] = "Keep the natural sound"
+        path.write_text(json.dumps(fixture))
+        result = self.select(PORTRAIT)
+        self.assertEqual(result["byStatus"], {"ai_pick": 2})
+        items = json.loads(path.read_text())["items"]
+        self.assertEqual([item["relativePath"] for item in items], [PORTRAIT, MOV])
+        self.assertEqual(items[1]["userNote"], "Keep the natural sound")
+
     def test_selection_validation(self):
+        self.assertEqual(self.select(MOV, SHORT, mediaId="duplicate", code=1)["error"], "invalid_selection")
         self.assertEqual(self.select(MOV, highlights=[{"startSec": 2, "endSec": 900}], code=1)["error"], "invalid_selection")
         self.assertEqual(self.select(MOV, reason="", code=1)["error"], "invalid_selection")
         self.assertFalse((self.data / "selection.json").exists())
@@ -507,6 +670,7 @@ class BridgeCli(PhoneCase):
         self.assertEqual((self.data / "selection.json").read_text(), "{broken")
 
     def test_pull_approved(self):
+        self.auto_approve("off")
         self.select(MOV, PORTRAIT, SHORT)
         self.decide(DCIM_100APPLE_IMG_0001_MOV="approved", DCIM_101APPLE_IMG_0001_MOV="added_by_user")
         result = self.run_cli("pull-approved", "--workspace", self.ws)
@@ -522,6 +686,7 @@ class BridgeCli(PhoneCase):
         self.assertEqual(len(list((self.data / "selected_media").iterdir())), 2)
 
     def test_pull_approved_audio_and_other(self):
+        self.auto_approve("off")
         paths = (SONG, PDF, README)
         self.assertEqual(self.select(*paths)["byStatus"], {"ai_pick": 3})
         selection = json.loads((self.data / "selection.json").read_text())
@@ -577,12 +742,27 @@ class BridgeCli(PhoneCase):
         self.assertFalse((self.data / ".mosaic").exists())
 
     def test_concurrent_updates_are_not_lost(self):
-        paths = [MOV, PORTRAIT, SHORT, HEIC, "DCIM/100APPLE/small.png"]
+        paths = [MOV, PORTRAIT, SHORT, "DCIM/100APPLE/small.png", *([HEIC] if HEIC_WORKS else [])]
         with ThreadPoolExecutor(5) as pool:
             list(pool.map(lambda path: self.clip("extract-frames", path), paths))
         self.assertEqual({c["relativePath"] for c in self.status()["coverage"]}, set(paths))
 
+    def test_workspaces_on_devices_are_refused(self):
+        places = [self.base / "DCIM/ws", self.base / "dcim"]
+        for place in places:
+            place.mkdir(parents=True, exist_ok=True)
+        for place in [*places, "/Volumes/CARD/ws" if MACOS else "/media/me/CARD/ws"]:
+            for command in (["settings", "--auto-approve", "off"], ["clean-temp"], ["headless", "start"]):
+                self.assertEqual(self.run_cli(*command, "--workspace", place, code=1)["error"], "invalid_workspace", place)
+        self.assertEqual(list(self.base.glob("[dD][cC][iI][mM]/**/.mosaic")), [])
+
     def test_local_folder_device(self):
+        samples = self.ws / "samples"
+        samples.mkdir()
+        (samples / "source.ts").write_text("export const clip = '🎥';\n")
+        (samples / "video.TS").write_bytes(b"\x47\x40\x00\x10\xff")
+        items = self.run_cli("list", "--device", f"local:{samples}")
+        self.assertEqual({i["filename"]: i["kind"] for i in items}, {"source.ts": "other", "video.TS": "video"})
         device = f"local:{self.phone}"
         self.assertEqual(len(self.run_cli("list", "--device", device)), FILE_COUNT)
         root = self.run_cli("folders", "--device", device)[0]
@@ -614,9 +794,12 @@ class BridgeCli(PhoneCase):
 class MosaicAppMode(BridgeCli):
     """The same behaviours through the running app's HTTP contract (ARCHITECTURE.md section 5)."""
 
+    settings_source = "bridge"
+
     def setUp(self):
         super().setUp()
-        root, seen = self.phone, []
+        root, seen, workspace = self.phone, [], str(self.ws)
+        settings = {"theme": "dark-pure", "autoApprove": True}
         helper = Server(root)
         self.addCleanup(helper.stop)
 
@@ -629,10 +812,12 @@ class MosaicAppMode(BridgeCli):
                 parts = [unquote(p) for p in url.path.split("/")[1:]]
                 seen.append(url.path)
                 headers = {"Range": self.headers["Range"]} if self.headers["Range"] else {}
+                if parts == ["health"]:
+                    return self.reply(200, {}, json.dumps({"ok": True, "workspace": workspace, "bridgePort": app.server_address[1]}).encode())
                 if self.headers.get("Authorization") != "Bearer app" and "token=app" not in url.query:
                     return self.reply(401, {}, b'{"error":"unauthorized"}')
-                if parts == ["health"]:
-                    return self.reply(200, {}, b'{"ok":true}')
+                if parts == ["api", "settings"]:
+                    return self.reply(200, {}, json.dumps(settings).encode())
                 target = "/devices"
                 if parts[:2] == ["api", "devices"] and len(parts) > 2:
                     target = f"/devices/{parts[2]}/{parts[3]}?{url.query}"
@@ -641,6 +826,13 @@ class MosaicAppMode(BridgeCli):
                 response, body = helper.request("GET", target, headers)
                 keep = {k: response.headers[k] for k in ("Content-Range", "Accept-Ranges", "Content-Type") if k in response.headers}
                 self.reply(response.status, keep, body)
+
+            def do_POST(self):
+                changes = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path != "/api/settings" or self.headers.get("Authorization") != "Bearer app":
+                    return self.reply(401, {}, b'{"error":"unauthorized"}')
+                settings.update(changes)
+                self.reply(200, {}, json.dumps(settings).encode())
 
             def reply(self, code, headers, body):
                 try:
@@ -681,8 +873,460 @@ class MosaicAppMode(BridgeCli):
         self.assertEqual(self.clip("extract-frames", MOV)["percentScanned"], 100)
         self.assertTrue(any(path.startswith("/media/") for path in self.seen))
 
-    test_local_folder_device = test_android_over_adb = None  # Direct mode only.
+    def test_an_app_with_another_workspace_keeps_its_own_setting(self):
+        other = Path(tempfile.mkdtemp(dir=self.base))
+        (other / ".mosaic").mkdir()
+        shutil.copy(self.data / "bridge.json", other / ".mosaic/bridge.json")
+        result = self.run_cli("settings", "--workspace", other, "--auto-approve", "off")
+        self.assertEqual(result["updatedVia"], "file")
+        self.assertTrue(self.run_cli("settings", "--workspace", self.ws)["autoApprove"])
+        self.assertFalse(self.run_cli("settings", "--workspace", other)["autoApprove"])
 
+    # Direct mode only.
+    test_local_folder_device = test_android_over_adb = test_workspaces_on_devices_are_refused = None
+
+
+class Tools(BridgeCli):
+    """Settings files, tool checks and headless mode. Nothing here needs a phone."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = tempfile.TemporaryDirectory()
+        cls.base = Path(cls.scratch.name).resolve()
+        cls.phone = cls.base / "phone"
+        cls.phone.mkdir()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.scratch.cleanup()
+
+    def headless(self, action, code=0, **env):
+        result = self.run_cli("headless", action, "--workspace", self.ws, code=code, **env)
+        self.assertNotIn("sekret", json.dumps(result) + self.stderr)
+        return result
+
+    def fake_app(self, name="mosaic-headless"):
+        program = self.base / f"{self.id()}-{name}" / name
+        program.parent.mkdir()
+        program.write_text(f"#!{sys.executable}\n{FAKE_APP}")
+        program.chmod(0o755)
+        self.addCleanup(self.kill_leftovers)
+        return {"MOSAIC_HEADLESS_BIN": str(program), "FAKE_CONFIG": str(self.config_dir())}
+
+    def kill_leftovers(self):
+        try:
+            os.kill(json.loads((self.config_dir() / "instance.json").read_text())["pid"], signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
+    def test_global_config_follows_while_no_app_runs(self):
+        config = self.config_dir() / "config.json"
+        self.auto_approve("off")
+        self.assertFalse(config.exists(), "only the app creates its config")
+        before = {"settings": {"theme": "light-paper", "autoApprove": True}, "recentWorkspaces": [{"name": "é"}]}
+        config.write_text(json.dumps(before))
+        self.auto_approve("off")
+        self.assertEqual(json.loads(config.read_text()), {**before, "settings": {"theme": "light-paper", "autoApprove": False}})
+        self.assertEqual(config.stat().st_mode & 0o777, 0o600)
+        config.write_text("{broken")
+        self.assertTrue(self.auto_approve("on")["ok"])
+        self.assertEqual(config.read_text(), "{broken")
+
+    def test_damaged_settings_never_approve(self):
+        self.data.mkdir()
+        path = self.data / "settings.json"
+        path.write_text("{broken")
+        self.assertFalse(self.run_cli("settings", "--workspace", self.ws)["autoApprove"])
+        self.auto_approve("on")
+        self.assertTrue(self.run_cli("settings", "--workspace", self.ws)["autoApprove"])
+        path.write_text(json.dumps({**json.loads(path.read_text()), "extra": 7}))
+        self.auto_approve("off")
+        self.assertEqual(json.loads(path.read_text())["extra"], 7)
+
+    def test_check_tools(self):
+        report = self.run_cli("check-tools")
+        self.assertEqual({key: type(value) for key, value in self.run_cli("doctor").items()}, {k: type(v) for k, v in report.items()})
+        self.assertEqual((report["ok"], report["os"], report["requiredReady"], report["missingRequired"]), (True, "macos" if MACOS else "linux", True, []))
+        self.assertTrue(report["arch"])
+        tools = {tool["id"]: tool for tool in report["tools"]}
+        self.assertEqual({t for t, tool in tools.items() if tool["required"]}, {"ffmpeg", "ffprobe", "python3"})
+        self.assertLessEqual({"uv", "pymobiledevice3", "adb", "mtp-detect", "imagemagick", "whisper", "sox", "yt-dlp", "exiftool", "pillow", "pillow_heif"}, set(tools))
+        self.assertEqual(("sips" in tools, "mosaic-iccore" in tools, "usbmuxd" in tools), (MACOS, MACOS, not MACOS))
+        for tool in tools.values():
+            self.assertIn(tool["category"], ("core", "deviceBridge", "editing"))
+            self.assertEqual(tool["installed"], bool(tool["path"]), tool)
+            # Homebrew on Linux has no usbmuxd. Such a gap is reported, not hidden.
+            self.assertTrue(tool["installed"] or tool["installCommand"] or tool["id"] in " ".join(report["warnings"]), tool)
+        self.assertEqual({t for t, tool in tools.items() if not tool["installed"]}, set(report["missingOptional"]))
+        self.assertRegex(tools["ffmpeg"]["version"], r"^\d")
+        capabilities = report["ffmpegCapabilities"]
+        self.assertLessEqual({"drawtext", "subtitles", "ass", "tonemap", "zscale", "loudnorm", "silencedetect", "ebur128"}, set(capabilities))
+        self.assertTrue(capabilities["loudnorm"] and isinstance(capabilities["hwEncoders"], list))
+        self.assertEqual(set(report["installCommands"]), {"required", "recommendedEditing", "deviceBridges"})
+
+    def test_missing_ffmpeg_comes_with_this_systems_command(self):
+        with mock.patch.object(bridge, "which", lambda name: None), mock.patch.object(bridge.os, "geteuid", lambda: 501):
+            for system, expected in (("macos", "brew install ffmpeg"), ("windows", "winget install -e --id Gyan.FFmpeg")):
+                with mock.patch.object(bridge, "os_id", lambda system=system: system):
+                    with self.assertRaisesRegex(bridge.BridgeError, expected):
+                        bridge.find_tool("ffmpeg")
+
+    def test_headless_when_stopped(self):
+        nothing = {"ok": True, "running": False, "mode": None, "pid": None, "baseUrl": None, "workspace": None, "os": bridge.os_id()}
+        self.assertEqual(self.headless("status"), nothing)
+        # Left over from a crash: nothing answers there, and pid 1 must not be touched.
+        info = {"pid": 1, "mode": "headless", "baseUrl": "http://127.0.0.1:9", "port": 9, "token": "sekret"}
+        (self.config_dir() / "instance.json").write_text(json.dumps(info))
+        self.assertEqual(self.headless("status"), nothing)
+        self.assertEqual((self.headless("stop")["ok"], self.headless("stop")["stopped"]), (True, False))
+        self.assertEqual(self.headless("start", code=1, MOSAIC_HEADLESS_BIN="/nowhere/mosaic")["error"], "headless_missing")
+
+    def test_headless_start_and_stop(self):
+        env = self.fake_app()
+        started = self.headless("start", **env)
+        self.assertEqual(set(started), {"ok", "mode", "pid", "baseUrl", "workspace"})
+        self.assertEqual((started["mode"], started["workspace"]), ("headless", str(self.ws)))
+        status = self.headless("status")
+        self.assertEqual({**started, "running": True, "os": bridge.os_id()}, status)
+        again = self.headless("start", code=1, **env)
+        self.assertEqual((again["error"], again["mode"], again["pid"]), ("already_running", "headless", started["pid"]))
+        self.assertIn(f"headless mode (PID {started['pid']})", again["message"])
+        self.assertEqual(self.headless("stop"), {"ok": True, "stopped": True, "pid": started["pid"]})
+        self.assertFalse(bridge.pid_alive(started["pid"]))
+        self.assertFalse(self.headless("status")["running"])
+
+    def test_headless_stop_ends_a_hung_process(self):
+        started = self.headless("start", **self.fake_app(), FAKE_STUBBORN="1")
+        self.assertTrue(self.headless("stop")["stopped"])
+        self.assertFalse(bridge.pid_alive(started["pid"]))
+
+    def test_headless_never_touches_the_desktop_app(self):
+        env = self.fake_app()
+        self.assertTrue(self.headless("start", **env)["ok"])
+        path = self.config_dir() / "instance.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "mode": "desktop"}))
+        status = self.headless("status")
+        self.assertEqual((status["running"], status["mode"]), (True, "desktop"))
+        self.assertEqual(self.headless("start", code=1, **env)["error"], "already_running")
+        self.assertEqual(self.headless("stop", code=1)["error"], "desktop_mode")
+        self.assertTrue(bridge.pid_alive(status["pid"]))
+
+    def test_headless_start_failures(self):
+        env = self.fake_app()
+        refused = self.headless("start", code=1, **env, FAKE_REFUSE="1")
+        self.assertEqual((refused["error"], refused["message"]), ("workspace_unavailable", "No."))
+        self.assertEqual(self.headless("start", code=1, **env, FAKE_CRASH="1")["error"], "headless_failed")
+        self.assertFalse(self.headless("status")["running"])
+
+
+# Everything that needs the phone runs in BridgeCli.
+for name in dir(BridgeCli):
+    if name.startswith("test_") and name not in vars(Tools):
+        setattr(Tools, name, None)
+
+
+class OtherSystems(unittest.TestCase):
+    """Rules for Linux and Windows, tried on any system."""
+
+    # The mounts and the expected drives are those of the test in src-tauri/src/devices/drives.rs.
+    MOUNTS = r"""/dev/nvme0n1p2 / ext4 rw 0 0
+proc /proc proc rw 0 0
+/dev/nvme0n1p1 /boot/efi vfat rw 0 0
+/dev/nvme0n1p3 /home ext4 rw 0 0
+/dev/loop3 /snap/core/1 squashfs ro 0 0
+/dev/loop9 /media/me/image ext4 ro 0 0
+tmpfs /run/user/1000 tmpfs rw 0 0
+tmpfs /mnt/wslg tmpfs rw 0 0
+C:\134 /mnt/c 9p rw 0 0
+cgroup2 /mnt/cgroup cgroup2 rw 0 0
+/dev/sda1 /media/me/SAN\040DISK exfat rw 0 0
+/dev/sda1 /var/lib/mirror exfat rw 0 0
+/dev/sdb1 /run/media/me/CARD vfat rw 0 0
+/dev/sdc1 /mnt/CARD vfat rw 0 0
+/dev/dm-0 /srv/backup ext4 rw 0 0
+/dev/mmcblk0p1 /opt/camera vfat rw 0 0
+/dev/nvme0n1p4 /data ext4 rw 0 0
+nas:/photos /mnt/nas nfs rw 0 0
+"""
+
+    def patch(self, target=bridge, **values):
+        for name, value in values.items():
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def linux(self, mounts):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        root = Path(scratch.name).resolve()
+        (root / "class").mkdir()
+
+        def disk(bus, name, partitions=()):
+            folder = root / "devices" / bus / "block" / name
+            (folder / "slaves").mkdir(parents=True)
+            (folder / "removable").write_text("0\n")
+            (root / "class" / name).symlink_to(folder)
+            for partition in partitions:
+                (folder / partition).mkdir()
+                (folder / partition / "partition").write_text("1\n")
+                (root / "class" / partition).symlink_to(folder / partition)
+            return folder
+
+        disk("pci0/nvme", "nvme0n1", ["nvme0n1p1", "nvme0n1p2", "nvme0n1p3", "nvme0n1p4"])
+        for bus, name in (("usb1/1-1", "sda"), ("usb1/1-2", "sdb"), ("usb2/2-1", "sdc"), ("usb2/2-2", "sdd")):
+            disk(f"pci0/{bus}", name, [f"{name}1"])
+        card = disk("pci0/mmc", "mmcblk0", ["mmcblk0p1"])
+        (card / "device").mkdir()
+        (card / "device/type").write_text("SD\n")
+        (disk("virtual", "dm-0") / "slaves/sdd1").mkdir()
+        real = os.path.isdir
+        self.patch(os_id=lambda: "linux", SYSFS_BLOCK=str(root / "class"), read_mounts=lambda: bridge.parse_mounts(mounts), lsblk_removable=set)
+        self.patch(os.path, isdir=lambda path: real(path) if str(path).startswith(str(root)) else True)
+
+    def test_linux_drives_match_the_app(self):
+        self.linux(self.MOUNTS)
+        expected = {
+            "CARD": "/run/media/me/CARD", "CARD (sdc1)": "/mnt/CARD", "SAN DISK": "/media/me/SAN DISK", "backup": "/srv/backup",
+            "camera": "/opt/camera", "nas": "/mnt/nas",
+        }  # fmt: skip
+        self.assertEqual({name: path for name, _, path in bridge.linux_drives()}, expected)
+        with self.assertRaises(bridge.BridgeError):
+            bridge.LocalFolders()._root("volume:GONE")
+
+    def test_linux_workspaces(self):
+        self.linux(self.MOUNTS)
+        refused = (
+            "/media/me/SAN DISK/ws", "/media", "/run/media/me/CARD/ws", "/mnt/c/Users/me/ws", "/run/user/1000/gvfs/gphoto2:host=x/ws",
+            "/srv/backup/ws", "/opt/camera/ws", "/var/lib/mirror/ws",
+        )  # fmt: skip
+        for path in refused:
+            self.assertTrue(bridge.on_external_drive(Path(path)), path)
+            with self.assertRaises(bridge.BridgeError) as caught:
+                bridge.Workspace(Path(path))
+            self.assertEqual(caught.exception.code, "invalid_workspace")
+        for path in ("/home/me/ws", "/data/ws", "/srv/other", "/run/user/1000/ws", "/mntx/ws", "/tmp/ws"):
+            self.assertFalse(bridge.on_external_drive(Path(path)), path)
+
+    def test_a_removable_system_disk_is_not_external(self):
+        self.linux("/dev/mmcblk0p1 / ext4 rw 0 0\n/dev/mmcblk0p1 /srv ext4 rw 0 0\n/dev/sda1 /media/pi/USB vfat rw 0 0\n")
+        self.assertFalse(bridge.on_external_drive(Path("/home/pi/ws")) or bridge.on_external_drive(Path("/srv/ws")))
+        self.assertEqual([name for name, _, _ in bridge.linux_drives()], ["USB"])
+        self.patch(lsblk_removable=lambda: {"/dev/mmcblk0p1"})
+        self.assertFalse(bridge.on_external_drive(Path("/srv/ws")))
+
+    def test_lsblk(self):
+        disks = [
+            {"name": "/dev/sda", "rm": False, "tran": "usb", "children": [{"name": "/dev/sda1", "rm": False, "tran": None}]},
+            {"name": "/dev/sdb", "rm": "1", "tran": None}, {"name": "/dev/mmcblk0", "rm": False, "hotplug": True, "tran": "mmc"},
+            {"name": "/dev/nvme0n1", "rm": "0", "hotplug": "0", "tran": "nvme", "children": [{"name": "/dev/nvme0n1p1"}]},
+        ]  # fmt: skip
+        self.patch(which=lambda name: name, try_tool=lambda *_: json.dumps({"blockdevices": disks}).encode())
+        self.assertEqual(bridge.lsblk_removable(), {"/dev/sda", "/dev/sda1", "/dev/sdb"})
+        self.patch(try_tool=lambda *_: None)
+        self.assertEqual(bridge.lsblk_removable(), set())
+
+    def test_windows_drives(self):
+        types, buses = {"C": 3, "D": 3, "E": 2, "F": 3, "G": 2, "Z": 4}, {"D": 17, "F": 7}
+        labels = {"E": "CARD", "F": ""}  # G is a card reader without a card.
+        self.patch(os_id=lambda: "windows", windows_drive_type=lambda x: types.get(x, 1), windows_bus_type=buses.get, windows_label=labels.get)
+        with mock.patch.dict(os.environ, SystemDrive="C:"):
+            self.assertEqual(bridge.windows_drives(), [("E:", "CARD (E:)", "E:\\"), ("F:", "Drive (F:)", "F:\\")])
+            for path, external in (("C:\\ws", False), ("D:\\ws", False), ("E:\\ws", True), ("f:\\ws", True), ("G:\\", True), ("\\\\nas\\ws", False), ("\\\\?\\Volume{1}\\ws", True)):
+                self.assertEqual(bridge.on_external_drive(path), external, path)
+
+    def test_folders_and_interpreters(self):
+        home = os.path.expanduser("~")
+        clean = {key: value for key, value in os.environ.items() if key not in ("XDG_CONFIG_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT")}
+        with mock.patch.dict(os.environ, clean, clear=True):
+            self.patch(os_id=lambda: "macos")
+            self.assertEqual(str(bridge.config_dir()), f"{home}/Library/Application Support/com.mosaic.desktop")
+            self.assertIn(f"{home}/Library/Android/sdk/platform-tools", bridge.tool_dirs())
+            self.patch(os_id=lambda: "linux")
+            self.assertEqual(str(bridge.config_dir()), f"{home}/.config/com.mosaic.desktop")
+            self.assertLessEqual({"/usr/sbin", "/snap/bin", f"{home}/Android/Sdk/platform-tools"}, set(bridge.tool_dirs()))
+            self.assertNotIn("/opt/homebrew/bin", bridge.tool_dirs())
+            for value, expected in (("/cfg", "/cfg/com.mosaic.desktop"), ("relative", f"{home}/.config/com.mosaic.desktop")):
+                os.environ["XDG_CONFIG_HOME"] = value
+                self.assertEqual(str(bridge.config_dir()), expected)
+            self.patch(os_id=lambda: "windows")
+            with tempfile.TemporaryDirectory() as data:
+                os.environ.update(APPDATA=data, LOCALAPPDATA=f"{data}/local")
+                self.assertEqual(bridge.config_dir(), Path(data, "com.mosaic.desktop"))
+                self.assertIn(os.path.join(f"{data}/local", "Android", "Sdk", "platform-tools"), bridge.tool_dirs())
+                for root in (f"{data}/local", data):
+                    python = Path(root, "uv/tools/pymobiledevice3/Scripts/python.exe")
+                    python.parent.mkdir(parents=True)
+                    python.touch(0o755)
+                    self.assertEqual(bridge.iphone_pythons()[0], str(python))
+
+    def test_every_tool_can_be_installed_everywhere(self):
+        self.patch(bridge.os, geteuid=lambda: 501)
+        systems = {"macos": ["brew"], "linux": ["apt", "dnf", "pacman", "zypper"], "windows": ["winget", "choco"]}
+        starts = {"apt": "sudo apt-get install -y", "dnf": "sudo dnf install -y", "pacman": "sudo pacman -S", "zypper": "sudo zypper install", "brew": "brew install", "winget": "winget install", "choco": "choco install"}
+        for system, managers in systems.items():
+            self.patch(os_id=lambda system=system: system)
+            for manager in managers:
+                for tool in ("ffmpeg", "ffprobe", "python3", "uv", "adb", "imagemagick", "sox", "exiftool", "yt-dlp", "whisper", "pymobiledevice3", "pillow", "pillow_heif"):
+                    command = bridge.install_command(tool, manager)
+                    portable = ("uv tool install ", "uv pip install ", "curl -LsSf https://astral.sh/uv/")
+                    self.assertTrue(command.startswith((starts[manager], *portable)), (tool, manager, command))
+        self.assertEqual(bridge.install_command("adb", "apt"), "sudo apt-get install -y adb")
+        self.patch(bridge.os, geteuid=lambda: 0)
+        self.patch(which=lambda name: None)
+        self.assertEqual(bridge.install_command("adb", "apt"), "apt-get install -y adb")
+
+    def test_both_scripts_contain_the_same_shared_block(self):
+        block = lambda path: re.search(r"# ---- Shared with.*?# ---- End of the shared block", path.read_text(), re.S).group()
+        self.assertEqual(block(HELPER), block(BRIDGE))
+
+    def test_importing_never_needs_unix(self):
+        for path in (BRIDGE, HELPER):
+            top = [n for n in ast.parse(path.read_text()).body if isinstance(n, (ast.Import, ast.ImportFrom))]
+            self.assertFalse({"fcntl", "msvcrt", "pwd", "PIL", "pillow_heif"} & {a.name for n in top for a in n.names}, path.name)
+
+
+class Photos(unittest.TestCase):
+    """Every photo tool must agree on size and rotation. sips is turned off by pretending this is Linux."""
+
+    TOOLS = {"sips": "macos", "pillow": "linux", "imagemagick": "linux", "ffprobe": "linux"}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.scratch = tempfile.TemporaryDirectory()
+        cls.folder = Path(cls.scratch.name)
+        # Left half white, right half black, 400x300. Displayed with orientation 6 (turned right): white on top.
+        plain = cls.folder / "plain.jpg"
+        ffmpeg("-f", "lavfi", "-i", "color=white:s=400x300", "-vf", "drawbox=x=200:w=200:h=300:color=black:t=fill", "-frames:v", "1", "-update", "1", plain)
+        exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0"
+        data = plain.read_bytes()
+        turned = data[:2] + b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif + data[2:]
+        (cls.folder / "turned.jpg").write_bytes(turned)
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=s=300x200", "-frames:v", "1", "-update", "1", cls.folder / "small.png")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.scratch.cleanup()
+
+    def available(self, tool):
+        if tool == "pillow":
+            return importlib.util.find_spec("PIL") is not None
+        if tool == "imagemagick":
+            return bridge.imagemagick("identify") is not None
+        return shutil.which(tool) is not None
+
+    def corners(self, path):
+        out = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vf", "scale=2:2:flags=area,format=gray", "-f", "rawvideo", "-"], capture_output=True).stdout
+        return [value > 128 for value in out]
+
+    def test_each_tool_reads_size_and_rotation(self):
+        tested = []
+        for tool, system in self.TOOLS.items():
+            if not self.available(tool):
+                continue
+            tested.append(tool)
+            with self.subTest(tool), mock.patch.object(bridge, "os_id", lambda system=system: system):
+                measure = getattr(bridge, f"size_with_{tool}")
+                convert = getattr(bridge, f"jpeg_with_{'ffmpeg' if tool == 'ffprobe' else tool}")
+                for name, size, small in (("plain.jpg", (400, 300), (200, 150)), ("turned.jpg", (300, 400), (150, 200)), ("small.png", (300, 200), (200, 134))):
+                    source, target = str(self.folder / name), str(self.folder / f"{tool}-{name}.jpg")
+                    self.assertEqual(measure(source, name[-3:]), size)
+                    self.assertTrue(convert(source, name[-3:], target, 200))
+                    width, height, swap, _ = bridge.ffprobe_photo(target)
+                    self.assertFalse(swap, "the JPEG itself is upright")
+                    self.assertLessEqual(max(abs(width - small[0]), abs(height - small[1])), 1, (name, width, height))
+                    if name != "small.png":
+                        light = [True, True, False, False] if name == "turned.jpg" else [True, False, True, False]
+                        self.assertEqual(self.corners(target), light, name)
+        self.assertIn("ffprobe", tested)
+
+    def test_rotated_heic(self):
+        source, target = self.folder / "turned.heic", str(self.folder / "turned-heic.jpg")
+        if not make_heic(self.folder / "turned.jpg", source):
+            self.skipTest("nothing here can write a HEIC")
+        self.assertEqual(bridge.photo_size(str(source), "heic"), (300, 400))
+        self.assertTrue(bridge.photo_to_jpeg(str(source), "heic", target, 200))
+        self.assertEqual((bridge.ffprobe_photo(target)[2], self.corners(target)), (False, [True, True, False, False]))
+
+    def test_orientation_is_read_from_the_file(self):
+        for order, header in (("big", b"MM\0*\0\0\0\x08"), ("little", b"II*\0\x08\0\0\0")):
+            entries = b"".join(v.to_bytes(n, order) for v, n in ((2, 2), (0x010F, 2), (2, 2), (1, 4), (0, 4), (0x0112, 2), (3, 2), (1, 4), (8, 2), (0, 2)))
+            for prefix, ext in ((b"\xff\xd8\xff\xe1..Exif\0\0", "jpg"), (b"", "dng"), (b"....ftypcrx CMT1", "cr3")):
+                photo = self.folder / f"tag.{ext}"
+                photo.write_bytes(prefix + header + entries)
+                self.assertEqual(bridge.photo_orientation(str(photo), ext), 8, (order, ext))
+        for damaged in (b"", b"MM", b"\xff\xd8Exif\0\0", b"II*\0\xff\xff\xff\xff"):
+            photo.write_bytes(damaged)
+            self.assertEqual(bridge.photo_orientation(str(photo), "jpg"), 1)
+
+    def test_older_ffmpeg_reports_rotation_as_a_tag(self):
+        answer = {"streams": [{"width": 400, "height": 300}], "frames": [{"tags": {"Orientation": "    8"}}]}
+        with mock.patch.object(bridge, "try_tool", lambda *_: json.dumps(answer).encode()):
+            self.assertEqual(bridge.ffprobe_photo("x.jpg"), (400, 300, True, "transpose=2,"))
+
+    def test_wrong_answers_are_refused(self):
+        damaged = self.folder / "damaged.jpg"
+        damaged.write_bytes(b"\xff\xd8 not a photo")
+        target = str(self.folder / "never.jpg")
+        self.assertIsNone(bridge.photo_size(str(damaged), "jpg"))
+        self.assertFalse(bridge.photo_to_jpeg(str(damaged), "jpg", target, 100))
+        for ext in ("heic", "dng"):  # ffmpeg would return one tile or a tiny preview.
+            self.assertIsNone(bridge.size_with_ffprobe(str(self.folder / "plain.jpg"), ext))
+            self.assertFalse(bridge.jpeg_with_ffmpeg(str(self.folder / "plain.jpg"), ext, target, 100))
+
+
+class Decoding(BridgeCli):
+    def test_frames_without_hardware_decoding(self):
+        folder = self.ws / "bin"
+        folder.mkdir()
+        wrapper = folder / "ffmpeg"
+        wrapper.write_text(f'#!/bin/sh\necho "$@" >> "{self.ws}/calls"\ncase "$*" in *-hwaccel*) exit 1;; esac\nexec "{shutil.which("ffmpeg")}" "$@"\n')
+        wrapper.chmod(0o755)
+        result = self.clip("extract-frames", MOV, PATH=f"{folder}:{os.environ['PATH']}")
+        self.assertEqual((result["ok"], result["frameCount"], result["percentScanned"]), (True, 10, 100))
+        calls = (self.ws / "calls").read_text().splitlines()
+        self.assertEqual(["-hwaccel" in call for call in calls], [True, False] if MACOS else [False])
+        self.assertEqual(len(list(Path(result["framesDir"]).iterdir())), 10)
+
+
+for name in dir(BridgeCli):
+    if name.startswith("test_") and name not in vars(Decoding):
+        setattr(Decoding, name, None)
+
+
+FAKE_APP = r'''
+import json, os, sys, threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+workspace = sys.argv[sys.argv.index("--workspace") + 1]
+if os.environ.get("FAKE_CRASH"):
+    sys.exit("something broke")
+if os.environ.get("FAKE_REFUSE"):
+    sys.exit(print(json.dumps({"ok": False, "error": "workspace_unavailable", "message": "No."})) or 1)
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+    def reply(self, code, data):
+        body = json.dumps(data).encode()
+        self.send_response(code); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def do_GET(self):
+        self.reply(200, {"ok": True, "workspace": workspace, "bridgePort": port})
+    def do_POST(self):
+        if self.path != "/api/shutdown" or self.headers.get("Authorization") != "Bearer sekret":
+            return self.reply(401, {"error": "unauthorized"})
+        self.reply(200, {"ok": True})
+        if not os.environ.get("FAKE_STUBBORN"):
+            threading.Thread(target=server.shutdown).start()
+server = HTTPServer(("127.0.0.1", 0), Handler)
+port = server.server_address[1]
+info = {"pid": os.getpid(), "mode": "headless", "workspace": workspace, "baseUrl": f"http://127.0.0.1:{port}", "port": port}
+os.makedirs(f"{workspace}/.mosaic", exist_ok=True)
+files = {f"{os.environ['FAKE_CONFIG']}/instance.json": info, f"{workspace}/.mosaic/bridge.json": {**info, "token": "sekret"}}
+for path, data in files.items():
+    with open(path, "w") as file:
+        json.dump(data, file)
+print(json.dumps({"ok": True, **info}), flush=True)
+server.serve_forever()
+for path in files:
+    os.unlink(path)
+'''
 
 FAKE_ADB = r"""#!/usr/bin/env python3
 import os, subprocess, sys
@@ -691,7 +1335,9 @@ with open(os.environ["ADB_LOG"], "a") as log:
     log.write(" ".join(args) + "\n")
 if args[0] == "devices":
     sys.exit(print("List of devices attached\nPIXEL device usb:1 model:Pixel_9\nSHY unauthorized usb:2\n"))
-command = args[3].replace("/sdcard", root).replace("stat -c '%s|%Y|%n'", "stat -f '%z|%m|%N'").replace("stat -c %s", "stat -f %z")
+command = args[3].replace("/sdcard", root)
+if sys.platform == "darwin":
+    command = command.replace("stat -c '%s|%Y|%n'", "stat -f '%z|%m|%N'").replace("stat -c %s", "stat -f %z")
 if args[2] == "exec-out":
     os.execvp("sh", ["sh", "-c", command])
 sys.stdout.write(subprocess.run(command, shell=True, capture_output=True, text=True).stdout.replace(root, "/sdcard"))

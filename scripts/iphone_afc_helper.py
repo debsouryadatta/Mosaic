@@ -11,40 +11,351 @@ Read-only guarantee
 -------------------
 `ReadOnlyAfc` is the only object that ever holds an `AfcService`. It exposes directory listing,
 stat, open (the mode is hard-coded to "r"), positional read and handle close, and nothing else.
-The only bytes this program writes go to this Mac: approved copies inside `.mosaic/selected_media/`
+The only bytes this program writes go to this computer: approved copies inside `.mosaic/selected_media/`
 (see `LocalCopy`) and photo-thumbnail scratch files that are removed before the response is sent.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
+import subprocess
 import sys
+import tempfile
 from importlib.util import find_spec
 
-PYTHON_FALLBACK = os.path.expanduser("~/.local/share/uv/tools/pymobiledevice3/bin/python")
+# ---- Shared with the other script: tools and photos --------------------------------------------------
+# media-bridge and iphone_afc_helper.py each run on their own, so both contain this block.
+# test_bridge.py fails when the two copies differ.
+
+HEIF_PHOTOS = ("heic", "heif")
+RAW_PHOTOS = ("dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raw")
+# Naming the format stops ImageMagick from guessing it, which could run a script format hidden in a photo.
+MAGICK_FORMATS = {
+    "jpg": "jpeg", "jpeg": "jpeg", "heic": "heic", "heif": "heic", "png": "png", "webp": "webp", "gif": "gif",
+    "bmp": "bmp", "tif": "tiff", "tiff": "tiff", "avif": "avif", "dng": "dng", "cr2": "cr2", "cr3": "cr3",
+    "nef": "nef", "arw": "arw", "orf": "orf", "rw2": "rw2",
+}  # fmt: skip
+EXIF_FILTERS = {
+    2: "hflip,", 3: "hflip,vflip,", 4: "vflip,", 5: "transpose=0,", 6: "transpose=1,", 7: "transpose=3,",
+    8: "transpose=2,",
+}  # fmt: skip
+
+
+def os_id() -> str:
+    return "macos" if sys.platform == "darwin" else "windows" if os.name == "nt" else "linux"
+
+
+def tool_dirs() -> list[str]:
+    """Where tools are installed when PATH is short, as it is for apps started from a desktop."""
+    home, system = os.path.expanduser("~"), os_id()
+    if system == "windows":
+        local = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+        programs = os.environ.get("ProgramFiles") or "C:\\Program Files"
+        found = [
+            os.path.join(home, ".local", "bin"),
+            os.path.join(home, "scoop", "shims"),
+            os.path.join(local, "Android", "Sdk", "platform-tools"),
+            os.path.join(local, "Microsoft", "WinGet", "Links"),
+            os.path.join(os.environ.get("ProgramData") or "C:\\ProgramData", "chocolatey", "bin"),
+            os.path.join(programs, "ffmpeg", "bin"),
+        ]
+        if os.path.isdir(programs):  # ImageMagick installs into a folder named after its version.
+            found += [os.path.join(programs, name) for name in os.listdir(programs) if name.startswith("ImageMagick")]
+    elif system == "macos":
+        found = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", f"{home}/.local/bin"]
+        found += [f"{home}/Library/Android/sdk/platform-tools"]
+        found += ["/opt/homebrew/opt/ffmpeg-full/bin", "/usr/local/opt/ffmpeg-full/bin"]  # Never linked into bin.
+    else:
+        found = ["/usr/local/bin", "/usr/bin", "/usr/sbin", "/snap/bin", f"{home}/.local/bin"]
+        found += [f"{home}/Android/Sdk/platform-tools"]
+    sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
+    return [*found, os.path.join(sdk, "platform-tools")] if sdk else found
+
+
+def which(name: str) -> str | None:
+    """PATH first, then the usual folders. On Windows this also finds .exe, .cmd and .bat files."""
+    return shutil.which(name) or shutil.which(name, path=os.pathsep.join(tool_dirs()))
+
+
+def iphone_pythons() -> list[str]:
+    """Interpreters of a `uv tool install pymobiledevice3`, best first."""
+    home, windows = os.path.expanduser("~"), os_id() == "windows"
+    roots = [os.environ.get("UV_TOOL_DIR")]
+    if windows:
+        roots += [os.path.join(os.environ[name], "uv", "tools") for name in ("APPDATA", "LOCALAPPDATA") if name in os.environ]
+    else:
+        roots += [os.path.join(os.environ.get("XDG_DATA_HOME") or f"{home}/.local/share", "uv", "tools")]
+        roots += [f"{home}/.local/share/uv/tools"]
+    python = ("Scripts", "python.exe") if windows else ("bin", "python")
+    found = [os.path.join(root, "pymobiledevice3", *python) for root in roots if root]
+    try:
+        with open(which("pymobiledevice3") or os.devnull, "rb") as script:
+            first_line = script.readline().decode("utf-8", "replace").strip()
+        if first_line.startswith("#!"):
+            found.append(first_line[2:].strip())
+    except OSError:
+        pass
+    return [path for path in dict.fromkeys(found) if os.access(path, os.X_OK)]
+
+
+def tool_options() -> dict:
+    # ffmpeg honours http_proxy, which would send loopback URLs (and tokens) through a proxy.
+    env = {key: value for key, value in os.environ.items() if key.lower() not in ("http_proxy", "all_proxy")}
+    return {"env": env, "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+
+
+def try_tool(command: list[str], timeout: float) -> bytes | None:
+    """stdout, which may be empty, or None when the tool failed."""
+    try:
+        result = subprocess.run(
+            command, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, **tool_options()
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def imagemagick(action: str) -> list[str] | None:
+    """The `convert` or `identify` command of ImageMagick 7 or 6."""
+    if magick := which("magick"):
+        return [magick, "identify"] if action == "identify" else [magick]
+    # On Windows, convert.exe is a disk tool.
+    old = which(action) if os_id() != "windows" else None
+    return [old] if old else None
+
+
+def open_with_pillow(path: str, ext: str):
+    if ext in RAW_PHOTOS or ext == "svg":
+        return None  # Pillow would return the tiny preview inside a RAW file.
+    try:
+        from PIL import Image
+
+        if ext in HEIF_PHOTOS:
+            from pillow_heif import register_heif_opener
+
+            register_heif_opener()
+    except ImportError:
+        return None
+    Image.MAX_IMAGE_PIXELS = 400_000_000  # Phones take 200 MP photos.
+    return Image.open(path)
+
+
+def orientation_field(data: bytes) -> tuple[int, str] | None:
+    """(offset, byte order) of the EXIF orientation in the first bytes of a JPEG, a TIFF or most RAW files."""
+    start = 0
+    if data[:2] not in (b"II", b"MM"):
+        start = next((at + len(mark) for mark in (b"Exif\0\0", b"CMT1") if (at := data.find(mark)) >= 0), len(data))
+    order = {b"II": "little", b"MM": "big"}.get(data[start : start + 2])
+    if order is None:
+        return None
+    first = start + int.from_bytes(data[start + 4 : start + 8], order)
+    for entry in range(first + 2, first + 2 + 12 * int.from_bytes(data[first : first + 2], order), 12):
+        if int.from_bytes(data[entry : entry + 2], order) == 0x0112:
+            return entry + 8, order
+    return None
+
+
+def photo_orientation(path: str, ext: str) -> int:
+    """EXIF orientation 1 to 8, from the file itself: sips on recent versions of macOS no longer tells."""
+    with open(path, "rb") as photo:
+        data = photo.read(512 * 1024)
+    if ext in (*HEIF_PHOTOS, "avif"):  # These keep the rotation, counterclockwise, in the header.
+        turn = re.search(rb"irot(.)", data.partition(b"mdat")[0], re.DOTALL)
+        return {1: 8, 2: 3, 3: 6}.get(turn[1][0] & 3, 1) if turn else 1
+    field = orientation_field(data)
+    value = int.from_bytes(data[field[0] : field[0] + 2], field[1]) if field else 1
+    return value if 1 <= value <= 8 else 1
+
+
+def size_with_sips(path: str, ext: str) -> tuple[int, int] | None:
+    sips = which("sips") if os_id() == "macos" else None
+    out = try_tool([sips, "-g", "pixelWidth", "-g", "pixelHeight", path], 30) if sips else None
+    values = {key: int(value) for key, value in re.findall(rb"(pixelWidth|pixelHeight): ([0-9]+)", out or b"")}
+    if len(values) < 2:
+        return None
+    width, height = values[b"pixelWidth"], values[b"pixelHeight"]
+    return (height, width) if photo_orientation(path, ext) >= 5 else (width, height)
+
+
+def jpeg_with_sips(path: str, ext: str, target: str, size: int) -> bool:
+    sips = which("sips") if os_id() == "macos" else None
+    # Mirrored photos are left to the other tools.
+    turn = {1: [], 3: ["-r", "180"], 6: ["-r", "90"], 8: ["-r", "270"]}.get(photo_orientation(path, ext))
+    if not sips or turn is None:
+        return False
+    command = [sips, "-s", "format", "jpeg", "-s", "formatOptions", "80", "-Z", str(size), *turn, path, "--out", target]
+    if try_tool(command, 90) is None:
+        return False
+    with open(target, "r+b") as picture:  # sips turns the pixels but keeps the old tag, which would turn them again.
+        if field := orientation_field(picture.read(64 * 1024)):
+            picture.seek(field[0])
+            picture.write((1).to_bytes(2, field[1]))
+    return True
+
+
+def size_with_pillow(path: str, ext: str) -> tuple[int, int] | None:
+    image = open_with_pillow(path, ext)
+    if image is None:
+        return None
+    with image:
+        if ext in ("tif", "tiff"):  # Pillow versions differ in when they rotate a TIFF.
+            from PIL import ImageOps
+
+            return ImageOps.exif_transpose(image).size
+        width, height = image.size
+        return (height, width) if image.getexif().get(0x0112, 1) in (5, 6, 7, 8) else (width, height)
+
+
+def jpeg_with_pillow(path: str, ext: str, target: str, size: int) -> bool:
+    image = open_with_pillow(path, ext)
+    if image is None or image.mode[0] in "IF":  # Pillow clips 16-bit and float images to white.
+        return False
+    from PIL import Image, ImageOps
+
+    with image:
+        profile = image.info.get("icc_profile") if image.mode in ("RGB", "RGBA") else None
+        clear = image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info
+        picture = image.convert("RGBA") if clear else image.convert("RGB") if image.mode == "P" else image
+        picture.thumbnail((size, size))
+        picture = ImageOps.exif_transpose(picture)
+        if clear:
+            background = Image.new("RGB", picture.size, "white")
+            background.paste(picture, mask=picture.getchannel("A"))
+            picture = background
+        picture.convert("RGB").save(target, "JPEG", quality=85, icc_profile=profile)
+    return True
+
+
+def size_with_imagemagick(path: str, ext: str) -> tuple[int, int] | None:
+    command = imagemagick("identify")
+    if not command or ext not in MAGICK_FORMATS:
+        return None
+    source = f"{MAGICK_FORMATS[ext]}:{path}[0]"
+    fields = (try_tool([*command, "-format", "%w %h %[orientation]\n", source], 60) or b"").decode().split()
+    if len(fields) < 2:
+        return None
+    width, height = int(fields[0]), int(fields[1])
+    # HEIC and AVIF arrive already rotated.
+    turned = ext not in (*HEIF_PHOTOS, "avif") and fields[2:3] in (["LeftTop"], ["RightTop"], ["RightBottom"], ["LeftBottom"])
+    return (height, width) if turned else (width, height)
+
+
+def jpeg_with_imagemagick(path: str, ext: str, target: str, size: int) -> bool:
+    command = imagemagick("convert")
+    if not command or ext not in MAGICK_FORMATS:
+        return False
+    turn = [] if ext in (*HEIF_PHOTOS, "avif") else ["-auto-orient"]
+    command += [f"{MAGICK_FORMATS[ext]}:{path}[0]", *turn, "-resize", f"{size}x{size}>", "-background", "white"]
+    command += ["-flatten", "-colorspace", "sRGB", "-quality", "85", f"jpeg:{target}"]
+    return try_tool(command, 90) is not None
+
+
+def heif_as_jpeg(path: str, ext: str, folder: str) -> str | None:
+    """A full-size, already rotated JPEG made by libheif."""
+    convert = (which("heif-convert") or which("heif-dec")) if ext in HEIF_PHOTOS else None
+    if not convert:
+        return None
+    try_tool([convert, "-q", "92", path, os.path.join(folder, "heif.jpg")], 60)
+    names = ("heif.jpg", "heif-1.jpg")  # Files with several pictures are numbered.
+    return next((full for name in names if os.path.exists(full := os.path.join(folder, name))), None)
+
+
+def size_with_libheif(path: str, ext: str) -> tuple[int, int] | None:
+    with tempfile.TemporaryDirectory(prefix="mosaic-heif-") as folder:
+        picture = heif_as_jpeg(path, ext, folder)
+        info = ffprobe_photo(picture) if picture else None
+    return info[:2] if info else None
+
+
+def jpeg_with_libheif(path: str, ext: str, target: str, size: int) -> bool:
+    with tempfile.TemporaryDirectory(prefix="mosaic-heif-") as folder:
+        picture = heif_as_jpeg(path, ext, folder)
+        return bool(picture) and ffmpeg_photo(["-noautorotate"], picture, "", target, size)
+
+
+def ffprobe_photo(path: str) -> tuple[int, int, bool, str] | None:
+    """Stored width and height, whether showing it swaps them, and the filters that ffmpeg needs to rotate it."""
+    ffprobe = which("ffprobe")
+    entries = "stream=width,height:stream_side_data=rotation:frame=width:frame_tags=Orientation:frame_side_data=rotation"
+    command = [ffprobe or "", "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_entries", entries]
+    out = try_tool([*command, "-of", "json", path], 30) if ffprobe else None
+    raw = json.loads(out) if out else {}
+    stream, frame = (raw.get("streams") or [{}])[0], (raw.get("frames") or [{}])[0]
+    if not stream.get("width") or not stream.get("height"):
+        return None
+    side_data = [*stream.get("side_data_list", []), *frame.get("side_data_list", [])]
+    rotation = next((data["rotation"] for data in side_data if "rotation" in data), None)
+    if rotation is not None:  # Newer versions of ffmpeg read EXIF and rotate on their own.
+        return stream["width"], stream["height"], abs(int(rotation)) % 180 == 90, ""
+    tag = str(frame.get("tags", {}).get("Orientation", "")).strip()
+    orientation = int(tag) if tag.isdigit() else 1
+    return stream["width"], stream["height"], orientation in (5, 6, 7, 8), EXIF_FILTERS.get(orientation, "")
+
+
+def ffmpeg_photo(options: list[str], path: str, filters: str, target: str, size: int) -> bool:
+    ffmpeg = which("ffmpeg")
+    scale = f"scale=w='if(gte(iw,ih),min(iw,{size}),-2)':h='if(gte(iw,ih),-2,min(ih,{size}))',format=yuvj420p"
+    command = [ffmpeg or "", "-nostdin", "-y", "-v", "error", *options, "-i", path, "-map", "0:v:0", "-frames:v", "1"]
+    command += ["-vf", filters + scale, "-q:v", "3", "-c:v", "mjpeg", "-f", "image2", "-update", "1", target]
+    return bool(ffmpeg) and try_tool(command, 60) is not None
+
+
+def size_with_ffprobe(path: str, ext: str) -> tuple[int, int] | None:
+    # ffmpeg sees one tile of a HEIC and the small preview in a RAW file: a wrong answer rather than a fallback.
+    info = ffprobe_photo(path) if ext not in (*HEIF_PHOTOS, *RAW_PHOTOS) else None
+    if not info:
+        return None
+    width, height, swap, _ = info
+    return (height, width) if swap else (width, height)
+
+
+def jpeg_with_ffmpeg(path: str, ext: str, target: str, size: int) -> bool:
+    info = ffprobe_photo(path) if ext not in (*HEIF_PHOTOS, *RAW_PHOTOS) else None
+    return info is not None and ffmpeg_photo([], path, info[3], target, size)
+
+
+def photo_size(path: str, ext: str) -> tuple[int, int] | None:
+    """Width and height as displayed. The first tool that can read the photo decides."""
+    for read in (size_with_sips, size_with_pillow, size_with_imagemagick, size_with_libheif, size_with_ffprobe):
+        try:
+            if size := read(path, ext):
+                return size
+        except Exception:  # Pillow raises almost anything for a damaged file. Try the next tool.
+            continue
+    return None
+
+
+def photo_to_jpeg(path: str, ext: str, target: str, size: int) -> bool:
+    """Write an upright JPEG with a longest edge of `size` to `target`, on this computer."""
+    for write in (jpeg_with_sips, jpeg_with_pillow, jpeg_with_imagemagick, jpeg_with_libheif, jpeg_with_ffmpeg):
+        try:
+            if write(path, ext, target, size) and os.path.getsize(target):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+# ---- End of the shared block -------------------------------------------------------------------------
 
 
 def _ensure_runtime() -> None:
-    """Re-exec under the interpreter that owns pymobiledevice3 when started with another Python."""
+    """Restart under the interpreter that owns pymobiledevice3 when started with another Python."""
     if all(find_spec(name) for name in ("pymobiledevice3", "starlette", "uvicorn")):
         return
-    candidates = []
-    tool = shutil.which("pymobiledevice3") or os.path.expanduser("~/.local/bin/pymobiledevice3")
-    try:
-        with open(tool, "rb") as script:
-            first_line = script.readline().decode("utf-8", "replace").strip()
-        if first_line.startswith("#!"):
-            candidates.append(first_line[2:].strip())
-    except OSError:
-        pass
-    candidates.append(PYTHON_FALLBACK)
-    if not os.environ.get("MOSAIC_HELPER_REEXEC"):
-        for python in candidates:
-            if os.access(python, os.X_OK):
-                os.environ["MOSAIC_HELPER_REEXEC"] = "1"
-                os.execv(python, [python, os.path.abspath(__file__), *sys.argv[1:]])
-    sys.exit("pymobiledevice3 is not installed. Run: uv tool install pymobiledevice3 --with starlette --with uvicorn")
+    pythons = iphone_pythons()
+    if pythons and not os.environ.get("MOSAIC_HELPER_REEXEC"):
+        os.environ["MOSAIC_HELPER_REEXEC"] = "1"
+        command = [pythons[0], os.path.abspath(__file__), *sys.argv[1:]]
+        if os_id() == "windows":  # There, exec starts a new process and ends this one, which looks like a crash.
+            sys.exit(subprocess.run(command).returncode)
+        os.execv(command[0], command)
+    sys.exit(
+        "pymobiledevice3 is not installed. Run: uv tool install pymobiledevice3==11.84.0 --with starlette --with uvicorn"
+    )
 
 
 if __name__ == "__main__":
@@ -54,14 +365,10 @@ import argparse
 import asyncio
 import hashlib
 import hmac
-import json
 import logging
 import posixpath
-import re
 import secrets
 import socket
-import subprocess
-import tempfile
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -356,7 +663,7 @@ def clean_file_path(path: str) -> str:
 
 
 def iso_utc(value: Any) -> str:
-    # pymobiledevice3 returns naive datetimes in the Mac's local time zone.
+    # pymobiledevice3 returns naive datetimes in the computer's local time zone.
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -484,7 +791,7 @@ class DeviceManager:
             "id": f"iphone:{serial}",
             "name": self._names.get(serial, "iPhone"),
             "kind": "iphone",
-            "protocol": "AFC + ImageCaptureCore",
+            "protocol": "AFC + ImageCaptureCore" if os_id() == "macos" else "AFC (USB)",
             "status": "ready",
             "mountPath": "/DCIM",
             "itemCount": 0,
@@ -757,17 +1064,14 @@ class AfcStreamResponse(Response):
 
 
 def find_tool(name: str) -> str:
-    for candidate in (shutil.which(name), f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}", f"/usr/bin/{name}"):
-        if candidate and os.access(candidate, os.X_OK):
-            return candidate
-    raise HelperError(501, "tool_missing", f"{name} is not installed.")
+    if tool := which(name):
+        return tool
+    raise HelperError(501, "tool_missing", f"{name} is not installed. Run: media-bridge check-tools")
 
 
 async def run_tool(*command: str, timeout: float) -> tuple[int, bytes, bytes]:
-    # ffmpeg honours http_proxy, which would route loopback URLs (and the token) through a proxy.
-    env = {key: value for key, value in os.environ.items() if key.lower() not in ("http_proxy", "all_proxy")}
     process = await asyncio.create_subprocess_exec(
-        *command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+        *command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **tool_options()
     )
     try:
         out, err = await asyncio.wait_for(process.communicate(), timeout)
@@ -794,40 +1098,15 @@ async def read_bytes(remote: RemoteFile, limit: Optional[int] = None) -> bytes:
         await remote.close()
 
 
-async def photo_dimensions(path: str) -> Optional[tuple[int, int]]:
-    """Display dimensions via sips. ffprobe reports a single 512px tile for HEIC, so it is not used."""
-    _, out, _ = await run_tool(
-        find_tool("sips"), "-g", "pixelWidth", "-g", "pixelHeight", "-g", "orientation", path, timeout=20
-    )
-    values = dict(re.findall(rb"(pixelWidth|pixelHeight|orientation): ([0-9]+)", out))
-    if not {b"pixelWidth", b"pixelHeight"} <= values.keys():
-        return None
-    width, height = int(values[b"pixelWidth"]), int(values[b"pixelHeight"])
-    return (height, width) if int(values.get(b"orientation", 1)) >= 5 else (width, height)
-
-
 async def photo_thumbnail(remote: RemoteFile) -> bytes:
+    ext = extension(remote.path)
     with tempfile.TemporaryDirectory(prefix="mosaic-thumb-") as scratch:
-        source, target = f"{scratch}/in.{extension(remote.path)}", f"{scratch}/out.jpg"
+        source, target = f"{scratch}/in.{ext}", f"{scratch}/out.jpg"
         Path(source).write_bytes(await read_bytes(remote))
-        dimensions = await photo_dimensions(source)
-        if dimensions:
-            size = str(min(THUMB_SIZE, max(dimensions)))  # sips would otherwise upscale small images.
-            await run_tool(
-                find_tool("sips"), "-s", "format", "jpeg", "-s", "formatOptions", "75", "-Z", size, source,
-                "--out", target, timeout=45,
-            )  # fmt: skip
-            if os.path.exists(target):
-                return Path(target).read_bytes()
-        # ffmpeg decodes only one tile of a HEIC, which would be a wrong picture rather than a fallback.
-        if extension(remote.path) not in ("heic", "heif"):
-            code, out, _ = await run_tool(
-                find_tool("ffmpeg"), "-v", "error", "-i", source, "-frames:v", "1", "-vf",
-                f"scale=w='min({THUMB_SIZE},iw)':h=-2,format=yuvj420p", "-f", "image2pipe", "-vcodec", "mjpeg",
-                "pipe:1", timeout=30,
-            )  # fmt: skip
-            if code == 0 and out:
-                return out
+        dimensions = await asyncio.to_thread(photo_size, source, ext)
+        size = min(THUMB_SIZE, max(dimensions or (THUMB_SIZE,)))  # sips would otherwise upscale small images.
+        if await asyncio.to_thread(photo_to_jpeg, source, ext, target, size):
+            return Path(target).read_bytes()
     raise HelperError(422, "undecodable", "This photo could not be decoded.")
 
 
@@ -902,7 +1181,7 @@ async def probe_photo(remote: RemoteFile) -> dict[str, Any]:
         source = f"{scratch}/in.{ext}"
         for limit in (PHOTO_HEADER_BYTES, None):  # The header is nearly always enough.
             Path(source).write_bytes(await read_bytes(remote, limit))
-            if dimensions := await photo_dimensions(source):
+            if dimensions := await asyncio.to_thread(photo_size, source, ext):
                 width, height = dimensions
                 return {
                     "width": width,
@@ -915,12 +1194,12 @@ async def probe_photo(remote: RemoteFile) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------------------------------
-# Approved copies onto this Mac
+# Approved copies onto this computer
 # --------------------------------------------------------------------------------------------------
 
 
 class LocalCopy:
-    """An atomic, hashed write on THIS MAC, confined to a `.mosaic/selected_media/` directory."""
+    """An atomic, hashed write on THIS COMPUTER, confined to a `.mosaic/selected_media/` directory."""
 
     FOLDER = (".mosaic", "selected_media")
 
@@ -971,7 +1250,7 @@ async def pull(manager: DeviceManager, device_id: str, path: str, dest: str) -> 
         raise HelperError(500, "local_write_failed", f"Could not write to .mosaic/selected_media/: {exc.strerror}") from exc
     try:
         if shutil.disk_usage(copy.path.parent).free < remote.size:
-            raise HelperError(507, "disk_full", "There is not enough free space on this Mac for that file.")
+            raise HelperError(507, "disk_full", "There is not enough free space on this computer for that file.")
         while copy.size < remote.size:
             chunk = await remote.pread(min(PULL_CHUNK, remote.size - copy.size), copy.size)
             if not chunk:
@@ -1136,17 +1415,34 @@ def create_app(manager: DeviceManager, port: int, token: str) -> Any:
     return TokenGuard(app, token)
 
 
-async def stop_with_parent(server: uvicorn.Server, parent: int) -> None:
+def parent_watch() -> Callable[[], bool]:
+    """A check that is true while the process that started this one is running."""
+    parent = os.getppid()
+    if os_id() != "windows":
+        return lambda: os.getppid() == parent
+    import ctypes
+
+    # Windows keeps reporting a dead parent's pid, so hold a handle that shows when it ends.
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    synchronize, wait_timeout = 0x00100000, 0x102
+    handle = kernel32.OpenProcess(synchronize, False, parent)
+    return lambda: not handle or kernel32.WaitForSingleObject(handle, 0) == wait_timeout
+
+
+async def stop_with_parent(server: uvicorn.Server, parent_runs: Callable[[], bool]) -> None:
     """Mosaic stops this helper when it quits. This covers a crash or a force quit."""
-    while os.getppid() == parent:
+    while parent_runs():
         await asyncio.sleep(1)
     server.should_exit = True
 
 
 async def serve(port: int, token: str, include_network: bool) -> None:
-    parent = os.getppid()
+    parent_runs = parent_watch()
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if os_id() != "windows":  # There it would let another program take over the port.
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", port))
     port = listener.getsockname()[1]
     manager = DeviceManager(include_network, TOTALS_WAIT)
@@ -1161,7 +1457,7 @@ async def serve(port: int, token: str, include_network: bool) -> None:
     listener.listen(128)  # Connections queue from here on, so the ready line below is truthful.
     ready = {"event": "ready", "baseUrl": f"http://127.0.0.1:{port}", "port": port, "token": token}
     print(json.dumps(ready), flush=True)
-    watch = asyncio.create_task(stop_with_parent(server, parent))
+    watch = asyncio.create_task(stop_with_parent(server, parent_runs))
     try:
         await server.serve(sockets=[listener])
     finally:
@@ -1209,6 +1505,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    sys.stdout.reconfigure(encoding="utf-8")  # Windows consoles default to a legacy code page.
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr, format="%(name)s: %(message)s")
     parser = build_parser()
     args = parser.parse_args()
