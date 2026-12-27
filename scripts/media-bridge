@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """media-bridge: JSON command line for AI agents working in a Mosaic workspace.
 
-Reads photos and videos from phones, cameras and drives READ-ONLY, and writes only inside the
-workspace: temp_cache/, selected_media/, selection.json and status.json. Every command prints one
-JSON document to stdout; failures print {"ok": false, "error", "message"} and exit non-zero.
+Reads photos and videos from phones, cameras and drives READ-ONLY, and writes only inside
+<workspace>/.mosaic/: temp_cache/, selected_media/, selection.json and status.json. Every command prints
+one JSON document to stdout; failures print {"ok": false, "error", "message"} and exit non-zero.
 
 It talks to the running Mosaic app when there is one (--url, MOSAIC_BRIDGE_URL, or
-<workspace>/.mosaic-bridge.json) and otherwise reads devices directly. Standard library only.
+<workspace>/.mosaic/bridge.json) and otherwise reads devices directly. Standard library only.
 """
 
 from __future__ import annotations
@@ -49,6 +49,7 @@ PHOTO_MIME = {
 }
 MEDIA_MIME = {**VIDEO_MIME, **PHOTO_MIME}
 
+DATA_DIR = ".mosaic"  # Everything Mosaic keeps in a workspace lives in this one folder.
 AGENT_STATES = ("idle", "analyzing", "pulling", "rendering", "cleaning", "completed", "error")
 USER_STATUSES = ("approved", "added_by_user", "removed_by_user")  # Only the user, in Mosaic, sets these.
 PULLABLE = ("approved", "added_by_user")
@@ -562,7 +563,7 @@ def connect(args):
     if not url:
         workspace = guess_workspace(args)
         try:
-            info = json.loads((workspace / ".mosaic-bridge.json").read_text()) if workspace else {}
+            info = json.loads((workspace / DATA_DIR / "bridge.json").read_text()) if workspace else {}
             url, token = info.get("baseUrl"), info.get("token")
         except (OSError, ValueError, AttributeError):
             url = None
@@ -593,8 +594,9 @@ def guess_workspace(args):
     if explicit:
         return Path(explicit).expanduser().resolve()
     here = Path.cwd().resolve()
-    markers = (".mosaic-bridge.json", "selection.json")
-    return next((p for p in (here, *here.parents) if any((p / marker).is_file() for marker in markers)), None)
+    markers = ("bridge.json", "selection.json")
+    parents = (here, *here.parents)
+    return next((p for p in parents if any((p / DATA_DIR / marker).is_file() for marker in markers)), None)
 
 
 class Workspace:
@@ -605,11 +607,14 @@ class Workspace:
             raise BridgeError("no_workspace", f"{root} is not a directory.")
         if "DCIM" in root.parts:
             raise BridgeError("invalid_workspace", "A workspace cannot live inside a device's DCIM folder.")
+        if DATA_DIR in root.parts:
+            raise BridgeError("invalid_workspace", f"Pass the project folder, not the {DATA_DIR} folder inside it.")
         self.root = root
+        self.data = root / DATA_DIR
 
-    def folder(self, name):
-        """A real directory inside the workspace; a symlink could redirect writes onto a device."""
-        path = self.root / name
+    def folder(self, name=""):
+        """A real directory inside .mosaic/; a symlink could redirect writes onto a device."""
+        path = self.data / name
         if path.resolve() != path:
             raise BridgeError("invalid_workspace", f"{path} is a symlink; refusing to write through it.")
         path.mkdir(parents=True, exist_ok=True)
@@ -618,12 +623,12 @@ class Workspace:
     @contextmanager
     def locked(self):
         """Serialises concurrent media-bridge commands that update the same JSON files."""
-        with open(self.root / ".mosaic-state.lock", "a") as lock:
+        with open(self.folder() / "state.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
     def write_json(self, name, data):
-        handle, temporary = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=self.root)
+        handle, temporary = tempfile.mkstemp(prefix=f".{name}.", suffix=".tmp", dir=self.data)
         try:
             with os.fdopen(handle, "w", encoding="utf-8") as file:
                 json.dump(data, file, indent=2, ensure_ascii=False)
@@ -631,7 +636,7 @@ class Workspace:
                 file.flush()
                 os.fsync(file.fileno())
             os.chmod(temporary, 0o644)
-            os.replace(temporary, self.root / name)
+            os.replace(temporary, self.data / name)
         except BaseException:
             os.unlink(temporary)
             raise
@@ -643,7 +648,7 @@ class Workspace:
             "tempClearedAt": None, "updatedAt": now_iso(), "coverage": [], "recentLogs": [],
         }  # fmt: skip
         try:
-            stored = json.loads((self.root / "status.json").read_text("utf-8"))
+            stored = json.loads((self.data / "status.json").read_text("utf-8"))
             status.update({key: value for key, value in stored.items() if value is not None})
         except FileNotFoundError:
             pass
@@ -665,7 +670,7 @@ class Workspace:
                 status["coveragePercent"] = 0
             status["skippedSegments"] = sum(len(gaps(entry)) for entry in entries) + tracked - len(entries)
             status["progressPercent"] = round(100 * status["processedClips"] / total) if total else 0
-            status["tempCacheBytes"] = measure(self.root / "temp_cache")[0]
+            status["tempCacheBytes"] = measure(self.data / "temp_cache")[0]
             status["updatedAt"] = now_iso()
             if command:
                 log = {"time": datetime.now().strftime("%H:%M:%S"), "command": command}
@@ -675,7 +680,7 @@ class Workspace:
 
     def read_selection(self):
         try:
-            selection = json.loads((self.root / "selection.json").read_text("utf-8"))
+            selection = json.loads((self.data / "selection.json").read_text("utf-8"))
             if not isinstance(selection["items"], list):
                 raise TypeError
             return selection
@@ -1271,9 +1276,9 @@ def cmd_storage(args):
     workspace = Workspace(guess_workspace(args))
     report = {"workspacePath": str(workspace.root)}
     for key, name in (("tempCache", "temp_cache"), ("selectedMedia", "selected_media"), ("outputs", "output")):
-        size, count = measure(workspace.root / name)
-        report[key] = {"path": str(workspace.root / name), "bytes": size, "itemCount": count}
-    state_files = [workspace.root / name for name in ("manifest.json", "selection.json", "status.json")]
+        size, count = measure(workspace.data / name)
+        report[key] = {"path": str(workspace.data / name), "bytes": size, "itemCount": count}
+    state_files = [workspace.data / name for name in ("manifest.json", "selection.json", "status.json")]
     report["stateFilesBytes"] = sum(path.stat().st_size for path in state_files if path.is_file())
     report["totalLocalBytes"] = report["stateFilesBytes"] + sum(
         report[key]["bytes"] for key in ("tempCache", "selectedMedia", "outputs")
@@ -1317,12 +1322,12 @@ def build_parser():
     listing.add_argument("--limit", type=int, default=0, help="maximum items (0 = all)")
     listing.add_argument("--offset", type=int, default=0)
     add("metadata", cmd_metadata, "Duration, size, fps and codec, without copying the file", clip=True)
-    frames = add("extract-frames", cmd_extract_frames, "Extract analysis frames into temp_cache/frames/", clip=True)
+    frames = add("extract-frames", cmd_extract_frames, "Extract analysis frames into .mosaic/temp_cache/frames/", clip=True)
     frames.add_argument("--fps", type=float, default=0.5)
     frames.add_argument("--start", type=float, default=0.0, help="seconds")
     frames.add_argument("--end", type=float, help="seconds (default: end of clip)")
     frames.add_argument("--max-size", type=int, default=1280, help="longest edge in pixels")
-    add("extract-audio", cmd_extract_audio, "Extract 16 kHz mono WAV into temp_cache/audio/", clip=True)
+    add("extract-audio", cmd_extract_audio, "Extract 16 kHz mono WAV into .mosaic/temp_cache/audio/", clip=True)
     status = add("set-status", cmd_set_status, "Update the live progress shown in Mosaic")
     status.add_argument("--state", required=True, choices=AGENT_STATES)
     status.add_argument("--phase")
@@ -1333,8 +1338,8 @@ def build_parser():
     status.add_argument("--current", help="filename being worked on")
     selection = add("write-selection", cmd_write_selection, "Publish your picks to Mosaic for review")
     selection.add_argument("--file", default="-", help="JSON file, or - for stdin")
-    add("pull-approved", cmd_pull_approved, "Copy user-approved files into selected_media/ with SHA-256")
-    add("clean-temp", cmd_clean_temp, "Empty temp_cache/")
+    add("pull-approved", cmd_pull_approved, "Copy user-approved files into .mosaic/selected_media/ with SHA-256")
+    add("clean-temp", cmd_clean_temp, "Empty .mosaic/temp_cache/")
     add("storage", cmd_storage, "Show how much this workspace stores on the Mac")
     return parser
 

@@ -1,4 +1,4 @@
-//! The single-clip buffer for MTP playback in `<workspace>/temp_cache/mtp_preview/`.
+//! The single-clip buffer for MTP playback in `<workspace>/.mosaic/temp_cache/mtp_preview/`.
 //!
 //! MTP cannot seek, so a clip has to land on disk before it can play. At most one clip is
 //! kept, and it is removed once nothing has played it for a while.
@@ -15,7 +15,7 @@ pub const FOLDER: &str = "mtp_preview";
 
 #[derive(Default)]
 pub struct PreviewBuffer {
-    /// `<workspace>/temp_cache`
+    /// `<workspace>/.mosaic/temp_cache`
     temp_dir: RwLock<Option<PathBuf>>,
     filling: tokio::sync::Mutex<()>,
     readers: Arc<AtomicUsize>,

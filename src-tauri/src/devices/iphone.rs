@@ -185,7 +185,7 @@ impl IphoneLayer {
         builder.body(body).map_err(|e| DeviceError::new(502, e.to_string()))
     }
 
-    /// Asks the helper for a verified copy at `dest`, which it confines to `selected_media/`.
+    /// Asks the helper for a verified copy at `dest`, which it confines to `.mosaic/selected_media/`.
     pub async fn pull(
         &self,
         device_id: &str,

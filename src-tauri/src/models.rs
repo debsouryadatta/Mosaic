@@ -1,6 +1,6 @@
 //! Shared contracts from `ARCHITECTURE.md` section 2.
 //!
-//! `selection.json` and `status.json` are also written by agents and the
+//! `.mosaic/selection.json` and `.mosaic/status.json` are also written by agents and the
 //! `media-bridge` CLI, so everything read from disk tolerates missing and `null`
 //! fields instead of rejecting the whole file.
 

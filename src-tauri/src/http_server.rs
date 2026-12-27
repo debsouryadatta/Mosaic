@@ -242,7 +242,7 @@ mod tests {
     use super::*;
     use crate::models::{MediaItem, PullResult, SelectionFile, SelectionItem, StatusFile};
     use crate::state::Paths;
-    use crate::workspace::{read_json, write_json};
+    use crate::workspace::{bridge_path, data_dir, read_json, status_path, write_json};
 
     type Events = Arc<Mutex<Vec<(String, Value)>>>;
 
@@ -433,7 +433,7 @@ mod tests {
     async fn local_files_stay_inside_their_bucket() {
         let app = App::start().await;
         let ws = app.open_workspace().await;
-        std::fs::write(ws.join("output/cut v1.mp4"), b"0123456789").unwrap();
+        std::fs::write(data_dir(&ws).join("output/cut v1.mp4"), b"0123456789").unwrap();
         let url = app.core.urls.local("output", "cut v1.mp4");
         let part = app.get(&url, Some("bytes=2-4")).await;
         assert_eq!(
@@ -467,16 +467,19 @@ mod tests {
         assert!(pull().await.pulled.is_empty(), "AI picks are not approvals");
         let refused = app.core.pull_approved(Some(vec![item.id.clone()])).await.unwrap();
         assert_eq!((refused.pulled.len(), refused.failed.len()), (0, 1));
-        assert_eq!(std::fs::read_dir(ws.join("selected_media")).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(data_dir(&ws).join("selected_media")).unwrap().count(), 0);
 
         app.core.save_selection(save("approved")).await.unwrap();
         let first = pull().await;
         assert_eq!((first.pulled.len(), first.total_bytes), (1, 1000), "{first:?}");
-        let copy = ws.join("selected_media/IMG #1.MOV");
+        let copy = data_dir(&ws).join("selected_media/IMG #1.MOV");
         assert_eq!(first.pulled[0].local_path, copy.to_string_lossy());
         assert_eq!(first.pulled[0].sha256, crate::pull::sha256_file(&copy).await.unwrap());
         let selection = app.core.selection().await.unwrap();
-        assert_eq!(selection.items[0].pulled_local_path.as_deref(), Some("selected_media/IMG #1.MOV"));
+        assert_eq!(
+            selection.items[0].pulled_local_path.as_deref(),
+            Some(".mosaic/selected_media/IMG #1.MOV")
+        );
 
         // A second pull keeps the verified copy; a damaged one is replaced.
         let modified = copy.metadata().unwrap().modified().unwrap();
@@ -485,7 +488,11 @@ mod tests {
         std::fs::write(&copy, b"damaged").unwrap();
         assert_eq!(pull().await.pulled.len(), 1);
         assert_eq!(copy.metadata().unwrap().len(), 1000);
-        assert_eq!(std::fs::read_dir(ws.join("selected_media")).unwrap().count(), 1, "no partial files");
+        assert_eq!(
+            std::fs::read_dir(data_dir(&ws).join("selected_media")).unwrap().count(),
+            1,
+            "no partial files"
+        );
 
         // Deleting the copy updates the selection and leaves the device alone.
         app.core.delete_storage_entry("selected_media", "IMG #1.MOV".into()).await.unwrap();
@@ -500,7 +507,7 @@ mod tests {
         let ws = app.open_workspace().await;
         app.add_device().await;
         for file in ["temp_cache/a.wav", "selected_media/b.mov", "output/c.mp4"] {
-            std::fs::write(ws.join(file), b"12345").unwrap();
+            std::fs::write(data_dir(&ws).join(file), b"12345").unwrap();
         }
         app.core.devices.cache.put("t", "1", b"thumb").unwrap();
         let before = app.core.inventory().await;
@@ -521,27 +528,29 @@ mod tests {
     async fn a_finished_render_clears_temp_files_and_emits_events() {
         let app = App::start().await;
         let ws = app.open_workspace().await;
-        let bridge: Value = read_json(&ws.join(".mosaic-bridge.json")).unwrap().unwrap();
+        let bridge: Value = read_json(&bridge_path(&ws)).unwrap().unwrap();
         assert_eq!(bridge["token"], app.bridge.token.as_str());
         assert_eq!(bridge["workspacePath"], ws.to_str().unwrap());
         let write = |state: &str| {
             let status = StatusFile { state: state.into(), ..Default::default() };
-            write_json(&ws.join("status.json"), &status, 0o644).unwrap();
+            write_json(&status_path(&ws), &status, 0o644).unwrap();
         };
 
-        std::fs::create_dir(ws.join("temp_cache/frames")).unwrap();
-        std::fs::write(ws.join("temp_cache/frames/1.jpg"), b"frame").unwrap();
+        std::fs::create_dir(data_dir(&ws).join("temp_cache/frames")).unwrap();
+        std::fs::write(data_dir(&ws).join("temp_cache/frames/1.jpg"), b"frame").unwrap();
         write("rendering");
         app.wait_for("status:updated", |s| s["state"] == "rendering").await;
         app.wait_for("storage:updated", |s| s["tempCache"]["bytes"] == 5).await;
-        assert!(ws.join("temp_cache/frames/1.jpg").exists(), "still rendering");
+        assert!(data_dir(&ws).join("temp_cache/frames/1.jpg").exists(), "still rendering");
 
         write("completed");
         app.wait_for("status:updated", |s| s["state"] == "completed" && !s["tempClearedAt"].is_null()).await;
-        assert!(!ws.join("temp_cache/frames").exists() && ws.join("temp_cache").is_dir());
+        assert!(
+            !data_dir(&ws).join("temp_cache/frames").exists() && data_dir(&ws).join("temp_cache").is_dir()
+        );
 
         app.core.shutdown().await;
-        assert!(!ws.join(".mosaic-bridge.json").exists());
+        assert!(!bridge_path(&ws).exists());
     }
 
     #[tokio::test]
@@ -552,9 +561,9 @@ mod tests {
             let mut settings = app.core.settings();
             settings.auto_clear_temp_on_quit = clear;
             app.core.update_settings(settings).await;
-            std::fs::write(ws.join("temp_cache/a.wav"), b"x").unwrap();
+            std::fs::write(data_dir(&ws).join("temp_cache/a.wav"), b"x").unwrap();
             app.core.shutdown().await;
-            assert_eq!(ws.join("temp_cache/a.wav").exists(), !clear);
+            assert_eq!(data_dir(&ws).join("temp_cache/a.wav").exists(), !clear);
         }
     }
 
@@ -599,7 +608,7 @@ mod tests {
         assert!(run(&["devices"]).await.contains(&device), "listed through the app, not directly");
         run(&["pull-approved"]).await;
         app.wait_for("selection:updated", |s| !s["items"][0]["pulledLocalPath"].is_null()).await;
-        assert_eq!(std::fs::metadata(ws.join("selected_media/IMG #1.MOV")).unwrap().len(), 1000);
+        assert_eq!(std::fs::metadata(data_dir(&ws).join("selected_media/IMG #1.MOV")).unwrap().len(), 1000);
         // The app accepts the copy the CLI made instead of making another one.
         assert_eq!(app.core.pull_approved(None).await.unwrap().pulled.len(), 1);
         assert_eq!(app.core.inventory().await.selected_media.item_count, 1);
@@ -676,7 +685,7 @@ mod tests {
         app.core.save_selection(selection).await.unwrap();
         let result = app.core.pull_approved(None).await.unwrap();
         assert_eq!((result.pulled.len(), result.total_bytes), (1, 700_000), "{result:?}");
-        assert!(std::fs::read(ws.join("selected_media/IMG_0001.MOV")).unwrap() == bytes);
+        assert!(std::fs::read(data_dir(&ws).join("selected_media/IMG_0001.MOV")).unwrap() == bytes);
         app.core.shutdown().await;
     }
 

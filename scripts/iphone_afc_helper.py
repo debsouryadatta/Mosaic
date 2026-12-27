@@ -5,13 +5,13 @@ Daemon:      iphone_afc_helper.py --serve --port 0 --token <hex>
 Standalone:  iphone_afc_helper.py devices
              iphone_afc_helper.py folders <serial>
              iphone_afc_helper.py media   <serial> [--folder DCIM/102APPLE]
-             iphone_afc_helper.py pull    <serial> <remote_path> <workspace>/selected_media/<name>
+             iphone_afc_helper.py pull    <serial> <remote_path> <workspace>/.mosaic/selected_media/<name>
 
 Read-only guarantee
 -------------------
 `ReadOnlyAfc` is the only object that ever holds an `AfcService`. It exposes directory listing,
 stat, open (the mode is hard-coded to "r"), positional read and handle close, and nothing else.
-The only bytes this program writes go to this Mac: approved copies inside `selected_media/`
+The only bytes this program writes go to this Mac: approved copies inside `.mosaic/selected_media/`
 (see `LocalCopy`) and photo-thumbnail scratch files that are removed before the response is sent.
 """
 
@@ -816,17 +816,19 @@ async def probe_photo(remote: RemoteFile) -> dict[str, Any]:
 
 
 class LocalCopy:
-    """An atomic, hashed write on THIS MAC, confined to a `selected_media/` directory."""
+    """An atomic, hashed write on THIS MAC, confined to a `.mosaic/selected_media/` directory."""
+
+    FOLDER = (".mosaic", "selected_media")
 
     def __init__(self, dest: str) -> None:
         self.path = Path(os.path.normpath(dest))
-        parents = [parent for parent in self.path.parents if parent.name == "selected_media"]
+        parents = [parent for parent in self.path.parents if parent.parts[-2:] == self.FOLDER]
         if not os.path.isabs(dest) or not parents:
-            raise HelperError(400, "invalid_destination", "dest must be an absolute path inside selected_media/.")
+            raise HelperError(400, "invalid_destination", "dest must be an absolute path inside .mosaic/selected_media/.")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         root = parents[0].resolve()
-        if root.name != "selected_media" or not self.path.parent.resolve().is_relative_to(root):
-            raise HelperError(400, "invalid_destination", "dest escapes selected_media/ through a symlink.")
+        if root.parts[-2:] != self.FOLDER or not self.path.parent.resolve().is_relative_to(root):
+            raise HelperError(400, "invalid_destination", "dest escapes .mosaic/selected_media/ through a symlink.")
         if self.path.is_symlink() or self.path.is_dir():
             raise HelperError(400, "invalid_destination", "dest is not a regular file.")
         self.part = self.path.with_name(f"{self.path.name}.{secrets.token_hex(4)}.part")
@@ -862,7 +864,7 @@ async def pull(manager: DeviceManager, device_id: str, path: str, dest: str) -> 
     try:
         copy = LocalCopy(dest)
     except OSError as exc:
-        raise HelperError(500, "local_write_failed", f"Could not write to selected_media/: {exc.strerror}") from exc
+        raise HelperError(500, "local_write_failed", f"Could not write to .mosaic/selected_media/: {exc.strerror}") from exc
     try:
         if shutil.disk_usage(copy.path.parent).free < remote.size:
             raise HelperError(507, "disk_full", "There is not enough free space on this Mac for that file.")
@@ -874,7 +876,7 @@ async def pull(manager: DeviceManager, device_id: str, path: str, dest: str) -> 
         sha256 = await asyncio.to_thread(copy.commit, remote.size)
         return {"ok": True, "dest": str(copy.path), "sizeBytes": copy.size, "sha256": sha256}
     except OSError as exc:
-        raise HelperError(500, "local_write_failed", f"Could not write to selected_media/: {exc.strerror}") from exc
+        raise HelperError(500, "local_write_failed", f"Could not write to .mosaic/selected_media/: {exc.strerror}") from exc
     finally:
         copy.discard()
         await remote.close()
@@ -1091,7 +1093,7 @@ def build_parser() -> argparse.ArgumentParser:
     media = commands.add_parser("media", help="list photos and videos")
     media.add_argument("serial")
     media.add_argument("--folder")
-    puller = commands.add_parser("pull", help="copy one file into selected_media/ with SHA-256")
+    puller = commands.add_parser("pull", help="copy one file into .mosaic/selected_media/ with SHA-256")
     puller.add_argument("serial")
     puller.add_argument("remote_path")
     puller.add_argument("dest_path")

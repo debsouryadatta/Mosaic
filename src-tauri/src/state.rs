@@ -212,7 +212,7 @@ impl AppCore {
     }
 
     pub fn set_workspace(&self, root: Option<PathBuf>, watcher: Option<WorkspaceWatcher>) {
-        self.devices.previews.set_temp_dir(root.as_ref().map(|root| root.join("temp_cache")));
+        self.devices.previews.set_temp_dir(root.as_deref().map(workspace::temp_cache_dir));
         *self.workspace.write().unwrap_or_else(|e| e.into_inner()) = root;
         *lock(&self.watcher) = watcher;
     }
@@ -236,7 +236,7 @@ impl AppCore {
         }
     }
 
-    /// Stops the helper and, when the user asked for it, empties `temp_cache/`.
+    /// Stops the helper and, when the user asked for it, empties `.mosaic/temp_cache/`.
     pub async fn shutdown(&self) {
         let workspace = self.workspace();
         // Without the watcher our own last writes no longer trigger any work.

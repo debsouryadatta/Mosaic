@@ -127,7 +127,7 @@ class ReadOnlyAudit(unittest.TestCase):
         calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
         opens = [c for c in calls if isinstance(c.func, ast.Attribute) and c.func.attr == "fopen"]
         self.assertEqual([c.args[1].value for c in opens], ["r"])
-        # Local mutations exist only in LocalCopy, the selected_media/ writer.
+        # Local mutations exist only in LocalCopy, the .mosaic/selected_media/ writer.
         local = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "LocalCopy")
         inside = {id(n) for n in ast.walk(local)}
         for node in attributes:
@@ -261,13 +261,13 @@ class HelperServer(PhoneCase):
         return response.status, json.loads(body)
 
     def test_pull(self):
-        folder = self.base / "ws/selected_media"
+        folder = self.base / "ws/.mosaic/selected_media"
         code, result = self.pull(PORTRAIT, folder / "a.MOV")
         data = (self.phone / PORTRAIT).read_bytes()
         self.assertEqual((code, result["sha256"], result["sizeBytes"]), (200, hashlib.sha256(data).hexdigest(), len(data)))
         self.assertEqual((folder / "a.MOV").read_bytes(), data)
         (folder / "escape").symlink_to(self.base)
-        for dest in (self.base / "elsewhere/a.MOV", "selected_media/a.MOV", folder / "../a.MOV", folder / "escape/a.MOV"):
+        for dest in (self.base / "elsewhere/a.MOV", self.base / "ws/selected_media/a.MOV", ".mosaic/selected_media/a.MOV", folder / "../a.MOV", folder / "escape/a.MOV"):
             self.assertEqual(self.pull(MOV, dest)[0], 400, dest)
         self.assertEqual(self.pull("DCIM/none.mov", folder / "b.mov")[0], 404)
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["a.MOV", "escape"])
@@ -328,10 +328,11 @@ class BridgeCli(PhoneCase):
 
     def setUp(self):
         self.ws = Path(tempfile.mkdtemp(dir=self.base))
+        self.data = self.ws / ".mosaic"
 
-    def run_cli(self, *args, stdin=None, code=0, **env):
+    def run_cli(self, *args, stdin=None, code=0, cwd=None, **env):
         result = subprocess.run(
-            [sys.executable, str(BRIDGE), *map(str, args)], input=stdin, capture_output=True, text=True, cwd=self.ws,
+            [sys.executable, str(BRIDGE), *map(str, args)], input=stdin, capture_output=True, text=True, cwd=cwd or self.ws,
             env={**os.environ, "MOSAIC_AFC_HELPER": str(FAKE), "FAKE_ROOT": str(self.phone), **env},
         )
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
@@ -342,7 +343,7 @@ class BridgeCli(PhoneCase):
         return self.run_cli(command, "--workspace", self.ws, "--device", self.device, "--path", path, *rest, **kwargs)
 
     def status(self):
-        return json.loads((self.ws / "status.json").read_text())
+        return json.loads((self.data / "status.json").read_text())
 
     def select(self, *paths, code=0, **extra):
         items = {i["relativePath"]: i for i in self.run_cli("list", "--device", self.device)}
@@ -350,10 +351,10 @@ class BridgeCli(PhoneCase):
         return self.run_cli("write-selection", "--workspace", self.ws, stdin=json.dumps({"items": picks}), code=code)
 
     def decide(self, **statuses):
-        selection = json.loads((self.ws / "selection.json").read_text())
+        selection = json.loads((self.data / "selection.json").read_text())
         for item in selection["items"]:
             item["status"] = statuses.get(item["relativePath"].replace("/", "_").replace(".", "_"), item["status"])
-        (self.ws / "selection.json").write_text(json.dumps(selection))
+        (self.data / "selection.json").write_text(json.dumps(selection))
 
     def test_browse(self):
         self.assertIn(self.device, [d["id"] for d in self.run_cli("devices")])
@@ -388,12 +389,14 @@ class BridgeCli(PhoneCase):
         entry = self.status()["coverage"][0]
         self.assertEqual((entry["percentScanned"], entry["audioWav"], entry["reinspectedRanges"]), (100, True, ["00:13-00:17"]))
         self.assertEqual(self.status()["skippedSegments"], 0)
-        self.assertEqual({p.name for p in self.ws.iterdir()}, {"temp_cache", "status.json", ".mosaic-state.lock"})
+        self.assertEqual([p.name for p in self.ws.iterdir()], [".mosaic"])
+        self.assertEqual({p.name for p in self.data.iterdir()}, {"temp_cache", "status.json", "state.lock"})
+        self.assertTrue(first["frames"][0]["file"].startswith(".mosaic/temp_cache/frames/IMG_0001/"))
 
     def test_same_name_clips_do_not_mix(self):
         dirs = [self.clip("extract-frames", path, "--fps", 1)["framesDir"] for path in (MOV, HEIC, PORTRAIT)]
         self.assertEqual(len(set(dirs)), 3)
-        self.assertTrue(dirs[0].endswith("temp_cache/frames/IMG_0001"))
+        self.assertTrue(dirs[0].endswith("/.mosaic/temp_cache/frames/IMG_0001"))
         self.assertEqual([c["percentScanned"] for c in self.status()["coverage"]], [100, 100, 100])
         self.assertEqual(self.status()["coveragePercent"], 100)
         self.run_cli("set-status", "--workspace", self.ws, "--state", "analyzing", "--processed", 3, "--total", 6)
@@ -416,10 +419,11 @@ class BridgeCli(PhoneCase):
     def test_selection_validation(self):
         self.assertEqual(self.select(MOV, highlights=[{"startSec": 2, "endSec": 900}], code=1)["error"], "invalid_selection")
         self.assertEqual(self.select(MOV, reason="", code=1)["error"], "invalid_selection")
-        self.assertFalse((self.ws / "selection.json").exists())
-        (self.ws / "selection.json").write_text("{broken")
+        self.assertFalse((self.data / "selection.json").exists())
+        self.data.mkdir(exist_ok=True)
+        (self.data / "selection.json").write_text("{broken")
         self.assertEqual(self.select(MOV, code=1)["error"], "corrupt_selection")
-        self.assertEqual((self.ws / "selection.json").read_text(), "{broken")
+        self.assertEqual((self.data / "selection.json").read_text(), "{broken")
 
     def test_pull_approved(self):
         self.select(MOV, PORTRAIT, SHORT)
@@ -427,39 +431,58 @@ class BridgeCli(PhoneCase):
         result = self.run_cli("pull-approved", "--workspace", self.ws)
         self.assertEqual([Path(p["path"]).name for p in result["pulled"]], ["IMG_0001.MOV", "IMG_0001_2.MOV"])
         for source, copy in ((MOV, "IMG_0001.MOV"), (PORTRAIT, "IMG_0001_2.MOV")):
-            self.assertEqual((self.ws / "selected_media" / copy).read_bytes(), (self.phone / source).read_bytes())
-        items = {i["relativePath"]: i for i in json.loads((self.ws / "selection.json").read_text())["items"]}
-        self.assertEqual(items[PORTRAIT]["pulledLocalPath"], "selected_media/IMG_0001_2.MOV")
+            self.assertEqual((self.data / "selected_media" / copy).read_bytes(), (self.phone / source).read_bytes())
+        items = {i["relativePath"]: i for i in json.loads((self.data / "selection.json").read_text())["items"]}
+        self.assertEqual(items[PORTRAIT]["pulledLocalPath"], ".mosaic/selected_media/IMG_0001_2.MOV")
         self.assertEqual(items[PORTRAIT]["sha256"], hashlib.sha256((self.phone / PORTRAIT).read_bytes()).hexdigest())
         self.assertNotIn("pulledLocalPath", items[SHORT])
         again = self.run_cli("pull-approved", "--workspace", self.ws)
         self.assertEqual((len(again["pulled"]), len(again["skipped"])), (0, 2))
-        self.assertEqual(len(list((self.ws / "selected_media").iterdir())), 2)
+        self.assertEqual(len(list((self.data / "selected_media").iterdir())), 2)
 
     def test_clean_temp_and_storage(self):
         self.clip("extract-frames", MOV)
         outside = self.base / "keep.txt"
         outside.write_text("keep")
-        (self.ws / "temp_cache/link").symlink_to(outside)
-        (self.ws / "output").mkdir()
-        (self.ws / "output/reel.mp4").write_bytes(b"123")
+        (self.data / "temp_cache/link").symlink_to(outside)
+        (self.data / "output").mkdir()
+        (self.data / "output/reel.mp4").write_bytes(b"123")
         before = self.run_cli("storage", "--workspace", self.ws)
         self.assertGreater(before["tempCache"]["bytes"], 0)
         self.assertEqual(before["outputs"]["bytes"], 3)
         cleaned = self.run_cli("clean-temp", "--workspace", self.ws)
         self.assertGreater(cleaned["freedBytes"], 0)
-        self.assertEqual(list((self.ws / "temp_cache").iterdir()), [])
-        self.assertTrue(outside.exists() and (self.ws / "output/reel.mp4").exists())
+        self.assertEqual(list((self.data / "temp_cache").iterdir()), [])
+        self.assertTrue(outside.exists() and (self.data / "output/reel.mp4").exists())
         self.assertEqual(self.status()["tempCacheBytes"], 0)
         self.assertIsNotNone(self.status()["tempClearedAt"])
 
     def test_symlinked_buckets_are_refused(self):
         target = Path(tempfile.mkdtemp(dir=self.base))
         (target / "precious").write_text("x")
-        (self.ws / "temp_cache").symlink_to(target)
+        self.data.mkdir(exist_ok=True)
+        (self.data / "temp_cache").symlink_to(target)
         self.assertEqual(self.run_cli("clean-temp", "--workspace", self.ws, code=1)["error"], "invalid_workspace")
         self.clip("extract-frames", MOV, code=1)
         self.assertEqual([p.name for p in target.iterdir()], ["precious"])
+
+    def test_symlinked_data_folder_is_refused(self):
+        target, workspace = Path(tempfile.mkdtemp(dir=self.base)), Path(tempfile.mkdtemp(dir=self.base))
+        (workspace / ".mosaic").symlink_to(target)
+        for command in (["set-status", "--state", "idle"], ["clean-temp"]):
+            self.assertEqual(self.run_cli(*command, "--workspace", workspace, code=1)["error"], "invalid_workspace")
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_workspace_is_found_from_inside_and_never_nested(self):
+        self.run_cli("set-status", "--workspace", self.ws, "--state", "analyzing")
+        self.data.joinpath("selection.json").write_text('{"items": []}')
+        inside = self.ws / "notes/drafts"
+        inside.mkdir(parents=True)
+        for cwd in (inside, self.data):
+            self.assertEqual(self.run_cli("storage", cwd=cwd)["workspacePath"], str(self.ws))
+        nested = self.run_cli("set-status", "--workspace", self.data, "--state", "idle", code=1)
+        self.assertEqual(nested["error"], "invalid_workspace")
+        self.assertFalse((self.data / ".mosaic").exists())
 
     def test_concurrent_updates_are_not_lost(self):
         paths = [MOV, PORTRAIT, SHORT, HEIC, "DCIM/100APPLE/small.png"]
@@ -537,10 +560,11 @@ class MosaicAppMode(BridgeCli):
         self.addCleanup(app.shutdown)
         self.seen, self.port = seen, app.server_address[1]
         info = {"baseUrl": f"http://127.0.0.1:{self.port}", "token": "app", "port": self.port}
-        (self.ws / ".mosaic-bridge.json").write_text(json.dumps(info))
+        self.data.mkdir()
+        (self.data / "bridge.json").write_text(json.dumps(info))
 
     def tearDown(self):
-        (self.ws / ".mosaic-bridge.json").unlink(missing_ok=True)
+        (self.data / "bridge.json").unlink(missing_ok=True)
 
     def test_discovery(self):
         self.run_cli("devices")
@@ -552,7 +576,7 @@ class MosaicAppMode(BridgeCli):
         self.assertEqual(self.run_cli("devices", "--url", "http://evil.example", code=1)["error"], "invalid_bridge_url")
 
     def test_stale_bridge_file_falls_back(self):
-        (self.ws / ".mosaic-bridge.json").write_text('{"baseUrl":"http://127.0.0.1:9","token":"x"}')
+        (self.data / "bridge.json").write_text('{"baseUrl":"http://127.0.0.1:9","token":"x"}')
         self.assertEqual(self.run_cli("devices")[0]["id"], "iphone:GOOD")
 
     def test_frames_audio_and_coverage(self):

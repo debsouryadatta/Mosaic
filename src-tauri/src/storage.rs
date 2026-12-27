@@ -1,6 +1,6 @@
 //! What Mosaic keeps on this Mac, and the only code that deletes any of it.
 //!
-//! Every deletion starts from a bucket folder inside the active workspace. Connected devices
+//! Every deletion starts from a bucket folder in `<workspace>/.mosaic/`. Connected devices
 //! are not reachable from here: workspaces cannot live on them, and symlinks are unlinked
 //! rather than followed.
 
@@ -19,7 +19,6 @@ use crate::urls::Urls;
 use crate::workspace;
 
 pub const BUCKET_FOLDERS: [&str; 3] = ["temp_cache", "selected_media", "output"];
-const STATE_FILES: [&str; 3] = ["manifest.json", "selection.json", "status.json"];
 const VIDEO_EXTENSIONS: [&str; 4] = ["mp4", "mov", "m4v", "webm"];
 
 fn invalid(message: &str) -> io::Error {
@@ -36,11 +35,14 @@ fn bucket_folder(bucket: &str) -> io::Result<&'static str> {
     }
 }
 
-/// The bucket directory, which must be a real folder: a symlink could point at a device.
+/// The bucket directory. It and `.mosaic` must be real folders: a symlink could point at a device.
 fn bucket_dir(workspace: &Path, bucket: &str) -> io::Result<PathBuf> {
-    let dir = workspace.canonicalize()?.join(bucket_folder(bucket)?);
-    if !dir.symlink_metadata()?.is_dir() {
-        return Err(invalid("This storage folder is a link, so Mosaic will not touch it."));
+    let data = workspace::data_dir(&workspace.canonicalize()?);
+    let dir = data.join(bucket_folder(bucket)?);
+    for folder in [&data, &dir] {
+        if !folder.symlink_metadata()?.is_dir() {
+            return Err(invalid("This storage folder is a link, so Mosaic will not touch it."));
+        }
     }
     Ok(dir)
 }
@@ -48,7 +50,7 @@ fn bucket_dir(workspace: &Path, bucket: &str) -> io::Result<PathBuf> {
 pub fn ensure_bucket(workspace: &Path, bucket: &str) -> io::Result<PathBuf> {
     match bucket_dir(workspace, bucket) {
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            std::fs::create_dir_all(workspace.join(bucket_folder(bucket)?))?;
+            std::fs::create_dir_all(workspace::ensure_data_dir(workspace)?.join(bucket_folder(bucket)?))?;
             bucket_dir(workspace, bucket)
         }
         other => other,
@@ -135,7 +137,7 @@ fn category(folder: &str, name: &str) -> String {
 }
 
 fn summarize(workspace: &Path, folder: &str, urls: &Urls) -> StorageBucketSummary {
-    let dir = workspace.join(folder);
+    let dir = workspace::data_dir(workspace).join(folder);
     let mut summary = StorageBucketSummary {
         path: dir.to_string_lossy().into_owned(),
         entries: Some(Vec::new()),
@@ -234,7 +236,9 @@ impl AppCore {
             };
             let (temp_cache, selected_media, outputs) =
                 (bucket("temp_cache"), bucket("selected_media"), bucket("output"));
-            let state_files_bytes = workspace.iter().flat_map(|ws| STATE_FILES.map(|name| ws.join(name)));
+            let state_files_bytes = workspace.iter().flat_map(|ws| {
+                [workspace::manifest_path(ws), workspace::selection_path(ws), workspace::status_path(ws)]
+            });
             let state_files_bytes =
                 state_files_bytes.filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum();
             StorageInventory {
@@ -354,8 +358,8 @@ impl AppCore {
 fn sync_state_files(workspace: &Path, folder: &str, removed: Option<&str>, emptied: bool) {
     let result = match folder {
         "temp_cache" => {
-            let bytes = measure(&workspace.join(folder)).0;
-            workspace::patch_json(workspace, "status.json", |status| {
+            let bytes = measure(&workspace::temp_cache_dir(workspace)).0;
+            workspace::patch_json(workspace, workspace::STATUS_FILE, |status| {
                 status["tempCacheBytes"] = json!(bytes);
                 if emptied {
                     status["tempClearedAt"] = json!(now_iso());
@@ -377,24 +381,27 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    fn workspace() -> (tempfile::TempDir, PathBuf) {
+    /// A workspace and its `.mosaic` folder.
+    fn workspace() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap().join("ws");
+        let data = root.join(".mosaic");
         for folder in BUCKET_FOLDERS {
-            fs::create_dir_all(root.join(folder)).unwrap();
+            fs::create_dir_all(data.join(folder)).unwrap();
         }
-        (dir, root)
+        (dir, root, data)
     }
 
     #[test]
     fn traversal_and_symlink_escapes_are_refused() {
-        let (dir, ws) = workspace();
+        let (dir, ws, data) = workspace();
         let outside = dir.path().join("precious.mov");
         fs::write(&outside, b"keep").unwrap();
-        fs::write(ws.join("selection.json"), b"{}").unwrap();
-        fs::create_dir(ws.join("temp_cache/frames")).unwrap();
-        symlink(dir.path(), ws.join("temp_cache/escape")).unwrap();
-        symlink(&outside, ws.join("temp_cache/link.mov")).unwrap();
+        fs::write(data.join("selection.json"), b"{}").unwrap();
+        fs::write(ws.join("AGENTS.md"), b"guide").unwrap();
+        fs::create_dir(data.join("temp_cache/frames")).unwrap();
+        symlink(dir.path(), data.join("temp_cache/escape")).unwrap();
+        symlink(&outside, data.join("temp_cache/link.mov")).unwrap();
         let absolute = outside.to_string_lossy().into_owned();
 
         for bad in [
@@ -410,45 +417,70 @@ mod tests {
             "link.mov",
             "a\0b",
             "../temp_cache",
+            "../../AGENTS.md",
         ] {
             assert!(delete_entry(&ws, "temp_cache", bad).is_err(), "{bad:?} must be refused");
         }
         for bucket in ["", "..", "thumbnail_cache", "all_local", "/Volumes"] {
             assert!(delete_entry(&ws, bucket, "frames").is_err(), "{bucket:?}");
         }
-        assert!(outside.exists() && ws.join("selection.json").exists());
+        assert!(outside.exists() && data.join("selection.json").exists() && ws.join("AGENTS.md").exists());
         delete_entry(&ws, "temp_cache", "frames").unwrap();
-        assert!(!ws.join("temp_cache/frames").exists());
+        assert!(!data.join("temp_cache/frames").exists());
     }
 
     #[test]
     fn clearing_unlinks_symlinks_without_following_them() {
-        let (dir, ws) = workspace();
+        let (dir, ws, data) = workspace();
         let outside = dir.path().join("device");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("IMG_1.MOV"), b"original").unwrap();
-        symlink(&outside, ws.join("temp_cache/device")).unwrap();
-        fs::create_dir_all(ws.join("temp_cache/frames/a")).unwrap();
-        fs::write(ws.join("temp_cache/frames/a/1.jpg"), b"x").unwrap();
+        symlink(&outside, data.join("temp_cache/device")).unwrap();
+        fs::create_dir_all(data.join("temp_cache/frames/a")).unwrap();
+        fs::write(data.join("temp_cache/frames/a/1.jpg"), b"x").unwrap();
 
         clear_bucket(&ws, "temp_cache").unwrap();
-        assert_eq!(fs::read_dir(ws.join("temp_cache")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(data.join("temp_cache")).unwrap().count(), 0);
         assert!(outside.join("IMG_1.MOV").exists());
     }
 
     #[test]
     fn a_bucket_that_is_a_symlink_is_never_cleared() {
-        let (dir, ws) = workspace();
+        let (dir, ws, data) = workspace();
         let outside = dir.path().join("device");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("IMG_1.MOV"), b"original").unwrap();
-        fs::remove_dir(ws.join("selected_media")).unwrap();
-        symlink(&outside, ws.join("selected_media")).unwrap();
+        fs::remove_dir(data.join("selected_media")).unwrap();
+        symlink(&outside, data.join("selected_media")).unwrap();
 
         assert!(clear_bucket(&ws, "selected_media").is_err());
         assert!(ensure_bucket(&ws, "selected_media").is_err());
         assert!(resolve_entry(&ws, "selected_media", "IMG_1.MOV").is_err());
         assert!(outside.join("IMG_1.MOV").exists());
+    }
+
+    #[test]
+    fn a_data_folder_that_is_a_symlink_is_never_cleared() {
+        let (dir, ws, data) = workspace();
+        let outside = dir.path().join("elsewhere");
+        fs::rename(&data, &outside).unwrap();
+        fs::write(outside.join("output/reel.mp4"), b"keep").unwrap();
+        symlink(&outside, &data).unwrap();
+
+        assert!(clear_bucket(&ws, "output").is_err());
+        assert!(ensure_bucket(&ws, "output").is_err());
+        assert!(delete_entry(&ws, "output", "reel.mp4").is_err());
+        assert!(outside.join("output/reel.mp4").exists());
+    }
+
+    #[test]
+    fn folders_outside_the_data_folder_are_left_alone() {
+        let (_dir, ws, data) = workspace();
+        fs::create_dir(ws.join("output")).unwrap();
+        fs::write(ws.join("output/build.bin"), b"theirs").unwrap();
+        fs::write(data.join("output/reel.mp4"), b"ours").unwrap();
+        clear_bucket(&ws, "output").unwrap();
+        assert!(ws.join("output/build.bin").exists() && !data.join("output/reel.mp4").exists());
     }
 
     #[test]

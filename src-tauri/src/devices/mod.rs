@@ -362,7 +362,7 @@ impl DeviceManager {
         Ok(crate::range::file_response(&path, mime, &request, ()).await?)
     }
 
-    /// MTP cannot seek, so the one clip being watched is buffered in `temp_cache/mtp_preview/`.
+    /// MTP cannot seek, so the one clip being watched is buffered in `.mosaic/temp_cache/mtp_preview/`.
     async fn preview_clip(
         &self,
         device_id: &str,

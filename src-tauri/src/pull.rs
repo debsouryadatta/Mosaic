@@ -1,4 +1,4 @@
-//! Verified copies of approved clips into `<workspace>/selected_media/`.
+//! Verified copies of approved clips into `<workspace>/.mosaic/selected_media/`.
 
 use std::path::{Path, PathBuf};
 
@@ -81,7 +81,7 @@ async fn copy_verified(
 /// `IMG_0001.MOV`, or `IMG_0001_<id>.MOV` when another clip already owns that name.
 fn destination(folder: &Path, item: &SelectionItem, items: &[SelectionItem]) -> PathBuf {
     let name = item.relative_path.rsplit('/').next().unwrap_or_default();
-    let local = format!("selected_media/{name}");
+    let local = workspace::pulled_path(name);
     let taken = items.iter().any(|other| {
         other.pulled_local_path.as_deref() == Some(&local)
             && (&other.device_id, &other.relative_path) != (&item.device_id, &item.relative_path)
@@ -97,7 +97,7 @@ fn destination(folder: &Path, item: &SelectionItem, items: &[SelectionItem]) -> 
 
 /// The already pulled copy, if it is still there and still matches its checksum.
 async fn existing_copy(workspace: &Path, item: &SelectionItem) -> Option<PulledFile> {
-    let relative = item.pulled_local_path.as_deref()?.strip_prefix("selected_media/")?;
+    let relative = item.pulled_local_path.as_deref()?.strip_prefix(&workspace::pulled_path(""))?;
     let path = storage::resolve_entry(workspace, "selected_media", relative).ok()?;
     let sha256 = sha256_file(&path).await.ok()?;
     if item.sha256.as_ref() != Some(&sha256) {
@@ -169,7 +169,7 @@ impl AppCore {
             match copied.await {
                 Ok((dest, bytes, sha256)) => {
                     let name = dest.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                    let local = format!("selected_media/{name}");
+                    let local = workspace::pulled_path(&name);
                     for known in items.iter_mut().filter(|i| i.media_id == item.media_id) {
                         known.pulled_local_path = Some(local.clone());
                     }
