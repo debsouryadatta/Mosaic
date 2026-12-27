@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { formatBytes, formatRelativeTime } from '../../lib/format';
-import { useMosaicStore } from '../../store/useMosaicStore';
+import { selectPlatform, useMosaicStore } from '../../store/useMosaicStore';
 import type {
   StorageBucket,
   StorageBucketInfo,
@@ -58,7 +58,7 @@ function useCleanup() {
   return {
     busy,
     clear: (bucket: StorageBucket, bytes: number) =>
-      run(() => clearStorageBucket(bucket), `${formatBytes(bytes)} freed on this Mac.`),
+      run(() => clearStorageBucket(bucket), `${formatBytes(bytes)} freed on this computer.`),
     remove: (bucket: StorageEntryBucket, entry: StorageEntry) =>
       run(
         () => deleteStorageEntry(bucket, entry.relativePath),
@@ -107,6 +107,7 @@ interface EntryListProps {
 function EntryList({ bucketId, bucket, cleanup, confirmDelete, getPlay }: EntryListProps) {
   const [showAll, setShowAll] = useState(false);
   const revealInFinder = useMosaicStore((s) => s.revealInFinder);
+  const { fileManager, revealLabel } = useMosaicStore(selectPlatform);
   const { entries } = bucket;
   const visible = showAll ? entries : entries.slice(0, COLLAPSED_ROWS);
   const hidden = entries.length - COLLAPSED_ROWS;
@@ -149,8 +150,8 @@ function EntryList({ bucketId, bucket, cleanup, confirmDelete, getPlay }: EntryL
                 <button
                   type="button"
                   className="btn-icon"
-                  aria-label={`Reveal ${entry.name} in Finder`}
-                  title="Reveal in Finder"
+                  aria-label={`Show ${entry.name} in ${fileManager}`}
+                  title={revealLabel}
                   onClick={() => void revealInFinder(entryPath(bucket, entry))}
                 >
                   <FolderOpen size={14} />
@@ -259,6 +260,7 @@ function TempCard({ storage, cleanup }: { storage: StorageInventory; cleanup: Cl
     setActiveView: s.setActiveView,
     revealInFinder: s.revealInFinder,
   }));
+  const { revealLabel } = useMosaicStore(selectPlatform);
   const { tempCache } = storage;
   return (
     <Card
@@ -285,7 +287,7 @@ function TempCard({ storage, cleanup }: { storage: StorageInventory; cleanup: Cl
             disabled={!tempCache.path}
             onClick={() => void revealInFinder(tempCache.path)}
           >
-            Reveal in Finder
+            {revealLabel}
           </button>
           <button
             type="button"
@@ -509,7 +511,7 @@ export function StorageView() {
             <div className="storage-hero">
               <p className="storage-total">{formatBytes(storage.totalLocalBytes)}</p>
               <p className="text-secondary">
-                used by Mosaic on this Mac{cleaned && ` · last cleaned ${cleaned}`}
+                used by Mosaic on this computer{cleaned && ` · last cleaned ${cleaned}`}
               </p>
               <Summary storage={storage} />
             </div>
@@ -527,7 +529,7 @@ export function StorageView() {
                   }}
                 >
                   This deletes thumbnails, temporary data, {storage.selectedMedia.itemCount} copied
-                  originals and {storage.outputs.itemCount} rendered outputs from this Mac. Rendered
+                  originals and {storage.outputs.itemCount} rendered outputs from this computer. Rendered
                   videos cannot be recovered. Your picks, notes and devices stay as they are.
                 </ConfirmBar>
               </div>
@@ -549,7 +551,7 @@ export function StorageView() {
                 noun="file"
                 emptyText="No originals copied yet. Approved picks land here when you pull them."
                 clearLabel="Clear All Copied Originals"
-                warning="Only the copies on this Mac are deleted. The originals on your devices are not touched, and you can pull them again."
+                warning="Only the copies on this computer are deleted. The originals on your devices are not touched, and you can pull them again."
                 cleanup={cleanup}
                 confirming={confirming === 'selected_media'}
                 onConfirming={setConfirming}
@@ -566,7 +568,7 @@ export function StorageView() {
                 noun="file"
                 emptyText="No renders yet. Finished Reels, Shorts and videos land here."
                 clearLabel="Clear All Outputs"
-                warning="Finished videos exist only on this Mac. This cannot be undone."
+                warning="Finished videos exist only on this computer. This cannot be undone."
                 cleanup={cleanup}
                 confirming={confirming === 'outputs'}
                 onConfirming={setConfirming}

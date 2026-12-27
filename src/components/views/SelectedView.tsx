@@ -2,11 +2,16 @@ import { CircleCheck, Film, Play } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { formatBytes, formatDuration } from '../../lib/format';
 import { buildAgentPrompt } from '../../lib/prompts';
-import { getMosaicStore, isApprovedPick, useMosaicStore } from '../../store/useMosaicStore';
+import {
+  getMosaicStore,
+  isApprovedPick,
+  selectPlatform,
+  useMosaicStore,
+} from '../../store/useMosaicStore';
 import type { MediaItem } from '../../types/mosaic';
 import { entryPath, listLocalCopies, promptContext, type LocalCopy } from '../common/actions';
 import { FileArt, isTimed } from '../common/media';
-import { ConfirmButton, CopyButton, formatCount } from '../common/ui';
+import { ConfirmButton, CopyButton, Disclosure, formatCount } from '../common/ui';
 
 /* ---------- Card ---------- */
 
@@ -99,7 +104,7 @@ function CopyCard({ copy, shot, deviceName, isActive, onActivate }: CopyCardProp
       </div>
       <div className="media-card-footer">
         <div className="media-card-caption truncate">
-          {[deviceName, pick?.sha256 ? 'Verified ✓' : 'Not verified'].filter(Boolean).join(' · ')}
+          {[deviceName, pick && !isApprovedPick(pick) ? 'No longer selected' : pick?.sha256 ? 'Verified ✓' : 'Not verified'].filter(Boolean).join(' · ')}
         </div>
         <div className="media-card-actions">
           {media && (
@@ -128,8 +133,9 @@ function CopyCard({ copy, shot, deviceName, isActive, onActivate }: CopyCardProp
 /* ---------- Header ---------- */
 
 function PullButton({ pending }: { pending: number }) {
-  const { pulling, status, approved, pullApproved } = useMosaicStore((s) => ({
+  const { pulling, busy, status, approved, pullApproved } = useMosaicStore((s) => ({
     pulling: s.pulling,
+    busy: s.approvingAll || s.openingWorkspace,
     status: s.agentStatus,
     approved: s.selection?.items.some(isApprovedPick) ?? false,
     pullApproved: s.pullApproved,
@@ -143,11 +149,11 @@ function PullButton({ pending }: { pending: number }) {
     <button
       type="button"
       className="btn"
-      disabled={pulling || !approved}
+      disabled={busy || pulling || !approved}
       title={approved ? 'Copies approved picks and verifies each one' : 'Approve a clip first'}
       onClick={() => void pullApproved()}
     >
-      {pulling ? progress : `Pull Approved from USB${pending > 0 ? ` (${pending})` : ''}`}
+      {pulling ? progress : pending > 0 ? `Pull Approved (${pending})` : 'Pull Approved'}
     </button>
   );
 }
@@ -169,6 +175,7 @@ export function SelectedView() {
       revealInFinder: s.revealInFinder,
       setActiveView: s.setActiveView,
     }));
+  const { revealLabel } = useMosaicStore(selectPlatform);
   const [active, setActive] = useState<string | null>(null);
 
   const copies = useMemo(
@@ -181,21 +188,12 @@ export function SelectedView() {
   }, [active, copies]);
 
   const copiedIds = new Set(copies.map(({ pick }) => pick?.mediaId));
-  const pending = (selection?.items ?? []).filter(
-    (item) => isApprovedPick(item) && !copiedIds.has(item.mediaId),
-  ).length;
-
-  const localBytes = storage?.selectedMedia.bytes ?? 0;
-  const totalItems = devices.reduce((sum, { itemCount }) => sum + (itemCount ?? 0), 0);
-  const totalBytes = devices.reduce((sum, device) => sum + (device.totalBytes ?? 0), 0);
-  // Without the source devices the totals are unknown, so no saving is claimed.
-  const copiedPercent = totalBytes > localBytes ? (localBytes / totalBytes) * 100 : null;
+  const selected = (selection?.items ?? []).filter(isApprovedPick);
+  const pending = selected.filter((item) => !copiedIds.has(item.mediaId)).sort((a, b) => a.order - b.order);
+  const copied = selected.length - pending.length;
   const stats = [
-    totalItems >= copies.length && totalItems > 0
-      ? `${copies.length} of ${formatCount(totalItems, 'file')} copied`
-      : `${formatCount(copies.length, 'file')} copied`,
-    `${formatBytes(localBytes)} local`,
-    copiedPercent !== null && `${(100 - copiedPercent).toFixed(1)}% MacBook storage saved`,
+    `${copied} of ${selected.length} selected files copied`,
+    `${formatBytes(storage?.selectedMedia.bytes)} local`,
   ];
 
   return (
@@ -203,7 +201,7 @@ export function SelectedView() {
       <header className="page-header copy-header">
         <div>
           <h1 className="page-title">Selected Media</h1>
-          <p className="page-subtitle">{stats.filter(Boolean).join(' · ')}</p>
+          <p className="page-subtitle">{stats.join(' · ')}</p>
         </div>
         <div className="page-actions">
           <button
@@ -212,9 +210,9 @@ export function SelectedView() {
             disabled={!storage?.selectedMedia.path}
             onClick={() => storage && void revealInFinder(storage.selectedMedia.path)}
           >
-            Reveal in Finder
+            {revealLabel}
           </button>
-          <PullButton pending={pending} />
+          <PullButton pending={pending.length} />
           <CopyButton
             className="btn btn-primary"
             disabled={!workspace || !selection?.items.some(isApprovedPick)}
@@ -225,14 +223,32 @@ export function SelectedView() {
         </div>
       </header>
 
-      {copiedPercent !== null && (
+      {selected.length > 0 && (
         <div
           className="copy-scale"
-          role="img"
-          aria-label={`${copiedPercent.toFixed(1)}% of your device library is on this Mac`}
+          role="progressbar"
+          aria-label="Selected files copied"
+          aria-valuenow={copied}
+          aria-valuemin={0}
+          aria-valuemax={selected.length}
         >
-          <span style={{ width: `${copiedPercent}%` }} />
+          {copied > 0 && <span style={{ width: `${(100 * copied) / selected.length}%` }} />}
         </div>
+      )}
+
+      {pending.length > 0 && (
+        <section className="section">
+          <Disclosure label={`${formatCount(pending.length, 'selected file')} awaiting copy`}>
+            <ul className="pending-copies">
+              {pending.map((item) => (
+                <li key={item.mediaId} title={item.relativePath}>
+                  <span className="truncate">{[item.role, item.filename].filter(Boolean).join(' · ')}</span>
+                  <span className="text-secondary tabular">{formatBytes(item.sizeBytes)}</span>
+                </li>
+              ))}
+            </ul>
+          </Disclosure>
+        </section>
       )}
 
       {copies.length > 0 ? (
@@ -255,15 +271,13 @@ export function SelectedView() {
           <CircleCheck size={36} />
           <h2 className="empty-title">Nothing copied yet</h2>
           <p className="empty-text">
-            {pending > 0
-              ? `${formatCount(pending, 'approved pick')} still on USB. Pull from USB to copy and verify the originals.`
-              : 'Approve picks first. Only those originals are copied to this Mac.'}
+            {pending.length > 0
+              ? 'Choose Pull Approved to copy and verify the selected originals on this computer.'
+              : 'In AI Picks, approve individual picks or choose Approve All. You can then copy them here.'}
           </p>
-          {pending === 0 && (
-            <button type="button" className="btn" onClick={() => setActiveView('ai-picks')}>
-              Review AI Picks
-            </button>
-          )}
+          <button type="button" className="btn" onClick={() => setActiveView('ai-picks')}>
+            Review AI Picks
+          </button>
         </div>
       )}
     </div>

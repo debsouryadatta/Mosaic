@@ -11,6 +11,7 @@ import {
   getMosaicStore,
   isApprovedPick,
   isLocalCopy,
+  selectPlatform,
   useMosaicStore,
 } from '../../store/useMosaicStore';
 import type { DeviceInfo, MediaItem, SelectionItem } from '../../types/mosaic';
@@ -18,12 +19,12 @@ import { TEMP_FOLDER, listLocalCopies } from '../common/actions';
 import { FileArt, Waveform, formatTag, isTimed, isVisual } from '../common/media';
 import { Stage, Transport, handlePlayerKey, isTyping, useMediaPlayer, type MediaPlayer } from '../common/player';
 import { Disclosure, useModalFocus } from '../common/ui';
-import { STATUS_LABELS, approveAction, removeAction } from '../views/AiPicksView';
+import { STATUS_LABELS, approveAction, removeAction, resolvePickMedia } from '../views/AiPicksView';
 import { getLibraryKind } from '../views/LibraryView';
 
 /** Says where the bytes come from. MTP cannot stream ranges, so it buffers one clip locally. */
 function sourceLabel(media: MediaItem, device: DeviceInfo | undefined): string {
-  if (isLocalCopy(media)) return 'Copy on this Mac';
+  if (isLocalCopy(media)) return 'Copy on this computer';
   if (device?.kind === 'android_mtp' || device?.status === 'mtp_fallback') {
     return `MTP · buffered in ${TEMP_FOLDER}`;
   }
@@ -33,13 +34,14 @@ function sourceLabel(media: MediaItem, device: DeviceInfo | undefined): string {
 
 /** The clips that the arrows step through: the list the preview was opened from. */
 function useSiblings(current: MediaItem): MediaItem[] {
-  const { activeView, browseMode, library, selection, storage, bridge } = useMosaicStore((s) => ({
+  const { activeView, browseMode, library, selection, storage, bridge, devices } = useMosaicStore((s) => ({
     activeView: s.activeView,
     browseMode: s.browseMode,
     library: s.media,
     selection: s.selection,
     storage: s.storage,
     bridge: s.bridge,
+    devices: s.devices,
   }));
 
   const list = useMemo(() => {
@@ -52,7 +54,10 @@ function useSiblings(current: MediaItem): MediaItem[] {
       const byId = new Map(library.map((item) => [item.id, item]));
       return [...(selection?.items ?? [])]
         .sort((a, b) => a.order - b.order)
-        .flatMap(({ mediaId }) => byId.get(mediaId) ?? []);
+        .flatMap((pick) => {
+          const { media, isPlayable } = resolvePickMedia(pick, byId, devices, bridge);
+          return isPlayable ? [media] : [];
+        });
     }
     const kind = getLibraryKind();
     // The command palette can open a file that the current tab does not list.
@@ -61,7 +66,7 @@ function useSiblings(current: MediaItem): MediaItem[] {
         ? library
         : library.filter((item) => item.kind === kind);
     return browseMode === 'all' ? groupMediaByDate(listed).flatMap(({ items }) => items) : listed;
-  }, [activeView, browseMode, library, selection, storage, bridge, current.kind]);
+  }, [activeView, browseMode, library, selection, storage, bridge, devices, current.kind]);
 
   return list.some(({ id }) => id === current.id) ? list : [current];
 }
@@ -262,6 +267,7 @@ function PdfPage({ media, onError }: { media: MediaItem; onError: () => void }) 
 
 /** Mount with `key={media.id}`. */
 function FileStage({ media, device }: { media: MediaItem; device: DeviceInfo | undefined }) {
+  const { fileManager } = useMosaicStore(selectPlatform);
   const text = useTextPreview(media);
   const [pdfFailed, setPdfFailed] = useState(false);
   const isPdf = media.ext === 'pdf' && media.sizeBytes <= MAX_PDF_BYTES && !pdfFailed;
@@ -293,7 +299,7 @@ function FileStage({ media, device }: { media: MediaItem; device: DeviceInfo | u
       </p>
       <p className="file-note">
         {isLocal
-          ? 'Copy on this Mac. Reveal it in Finder to open it.'
+          ? `Copy on this computer. Open it from ${fileManager}.`
           : 'Read-only file on device — approve & pull to open locally'}
       </p>
     </div>

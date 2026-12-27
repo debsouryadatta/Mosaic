@@ -189,6 +189,18 @@
   transition: width 0.6s ease;
 }
 
+.pending-copies li {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.pending-copies .tabular {
+  flex: none;
+}
+
 .card-grid.copy-grid {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
@@ -860,6 +872,26 @@
   text-wrap: pretty;
 }
 
+.settings-note.settings-note-spaced {
+  margin: 14px 0 28px;
+}
+
+/* ---------- Auto-approve ---------- */
+
+/* In a narrow window the pick counts shorten first, not the title. */
+.view-title.picks-title {
+  flex: none;
+}
+
+.btn-quiet.auto-approve {
+  flex: none;
+  white-space: nowrap;
+}
+
+.empty-state .auto-approve {
+  margin-top: 14px;
+}
+
 /* ---------- Copy Prompt sheet ---------- */
 
 .scrim.sheet-scrim {
@@ -881,9 +913,12 @@
   animation: drawer-in 0.22s var(--ease-out);
 }
 
+/* Long prompts scroll here, so the footer always stays in view. */
 .prompt-sheet .prompt-text {
   flex: 1;
+  min-height: 120px;
   margin: 0;
+  overflow-y: auto;
 }
 
 .btn.prompt-open {
@@ -918,6 +953,14 @@
 
 .prompt-copy {
   min-width: 128px;
+}
+
+.prompt-approval {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  /* Lines the dot up with the text above. */
+  margin-left: -9px;
 }
 
 /* ---------- Read-only sheet ---------- */

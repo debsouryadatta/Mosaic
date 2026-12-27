@@ -38,6 +38,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoClearTempOnQuit: true,
   tempWarningGb: 2,
   defaultWorkspaceDir: '',
+  autoApprove: true,
 };
 
 /** Tauri rejects with plain strings or serialized errors, not `Error` instances. */
@@ -98,6 +99,9 @@ export const getSelection = () => nativeOnly<SelectionFile>('get_selection');
 export const saveSelection = (selection: SelectionFile) =>
   nativeOnly<SelectionFile>('save_selection', { selection });
 
+export const approvePending = (mediaIds: string[]) =>
+  nativeOnly<[SelectionFile, number]>('approve_pending', { mediaIds });
+
 export const getAgentStatus = () => nativeOnly<StatusFile>('get_agent_status');
 
 export const pullApprovedMedia = (mediaIds: string[] | null = null) =>
@@ -128,6 +132,8 @@ export interface MosaicEventPayloads {
   'status:updated': StatusFile;
   'outputs:updated': OutputFile[];
   'storage:updated': StorageInventory;
+  /** An agent or another window changed the settings. */
+  'settings:updated': AppSettings;
 }
 
 async function on<K extends keyof MosaicEventPayloads>(
@@ -156,6 +162,9 @@ export const onOutputsUpdated = (handler: (outputs: OutputFile[]) => void) =>
 
 export const onStorageUpdated = (handler: (storage: StorageInventory) => void) =>
   on('storage:updated', handler);
+
+export const onSettingsUpdated = (handler: (settings: AppSettings) => void) =>
+  on('settings:updated', handler);
 
 /* ---------- Plugins ---------- */
 

@@ -1,7 +1,7 @@
 import { Check, Lock } from 'lucide-react';
 import { useEffect, useReducer, useState } from 'react';
 import { formatBytes, formatRelativeTime } from '../../lib/format';
-import { useMosaicStore } from '../../store/useMosaicStore';
+import { selectPickCounts, useMosaicStore } from '../../store/useMosaicStore';
 import '../../styles/views-a.css';
 import type { AgentState, StatusFile } from '../../types/mosaic';
 
@@ -41,22 +41,31 @@ function AgentLine() {
   }, []);
 
   const isActive = isAgentActive(status);
+  const pending = useMosaicStore((s) => s.activeView === 'ai-picks' ? 0 : selectPickCounts(s).needsReview);
+  const review = status?.state === 'idle' && pending > 0;
   const percent = Math.min(100, Math.max(0, status?.progressPercent ?? 0));
 
   return (
-    <button
-      type="button"
-      className="link-quiet agent-line"
-      title={status?.message || undefined}
-      onClick={() => setActiveView('agent')}
-    >
-      <span className="truncate">{isActive ? progressText(status) : idleText(status)}</span>
-      {isActive && (
-        <span className="progress" role="progressbar" aria-label="Agent progress" aria-valuenow={percent}>
-          <span style={{ width: `${percent}%` }} />
-        </span>
+    <div>
+      {review && (
+        <button type="button" className="link" onClick={() => setActiveView('ai-picks')}>
+          Review AI Picks ({pending})
+        </button>
       )}
-    </button>
+      <button
+        type="button"
+        className="link-quiet agent-line"
+        title={status?.message || 'Agent Activity'}
+        onClick={() => setActiveView('agent')}
+      >
+        <span className="truncate">{isActive ? progressText(status) : idleText(status)}</span>
+        {isActive && (
+          <span className="progress" role="progressbar" aria-label="Agent progress" aria-valuenow={percent}>
+            <span style={{ width: `${percent}%` }} />
+          </span>
+        )}
+      </button>
+    </div>
   );
 }
 

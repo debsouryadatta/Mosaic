@@ -20,6 +20,7 @@ const DATA_FILES = [
   'status.json',
   'output/',
   'manifest.json',
+  'settings.json',
 ] as const;
 
 const plural = (count: number, noun: string) => `${count} ${noun}${count === 1 ? '' : 's'}`;
@@ -65,7 +66,7 @@ export function WelcomeView() {
             disabled={opening || !defaultDir}
             onClick={() => void openWorkspace(defaultDir)}
           >
-            Open Default Workspace
+            Open Project Workspace
           </button>
         </div>
         <button

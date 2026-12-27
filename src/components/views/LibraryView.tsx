@@ -250,7 +250,7 @@ interface GalleryProps {
   onPreview: (item: MediaItem) => void;
 }
 
-/** Clicking empty space clears the selection, as in Finder. */
+/** Clicking empty space clears the selection, as in a file manager. */
 const clearOnEmptyClick = (onSelect: GalleryProps['onSelect']) => (event: MouseEvent) => {
   if (!(event.target as Element).closest('[data-media], button')) onSelect(null);
 };

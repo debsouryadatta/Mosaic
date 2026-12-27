@@ -8,7 +8,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { getMosaicStore } from '../../store/useMosaicStore';
+import { getMosaicStore, useMosaicStore } from '../../store/useMosaicStore';
 
 export const formatCount = (count: number, noun: string) =>
   `${count.toLocaleString('en-US')} ${noun}${count === 1 ? '' : 's'}`;
@@ -215,6 +215,32 @@ export function Switch({ label, checked, disabled, onChange }: SwitchProps) {
       disabled={disabled}
       onClick={() => onChange(!checked)}
     />
+  );
+}
+
+/** Compact view of the Auto-Approve setting, for the places where it changes what happens next. */
+export function AutoApproveToggle() {
+  const { autoApprove, updateSettings } = useMosaicStore((s) => ({
+    autoApprove: s.settings.autoApprove,
+    updateSettings: s.updateSettings,
+  }));
+  return (
+    <button
+      type="button"
+      className="btn-quiet auto-approve"
+      role="switch"
+      aria-checked={autoApprove}
+      aria-label="Auto-approve AI picks"
+      title={
+        autoApprove
+          ? 'Agents approve their picks, copy originals and render without waiting. Click to review picks yourself.'
+          : 'Agents stop and wait for your review. Click to let them approve their own picks.'
+      }
+      onClick={() => void updateSettings({ autoApprove: !autoApprove })}
+    >
+      <span className={`status-dot ${autoApprove ? '' : 'is-hollow'}`} />
+      Auto-Approve: {autoApprove ? 'On' : 'Off'}
+    </button>
   );
 }
 

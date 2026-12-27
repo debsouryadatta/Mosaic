@@ -1,4 +1,4 @@
-import { Check, Maximize2, Pause, Play, Sparkle, X } from 'lucide-react';
+import { Check, CheckCheck, Maximize2, Pause, Play, Sparkle, X } from 'lucide-react';
 import {
   useCallback,
   useEffect,
@@ -13,6 +13,7 @@ import {
 import { formatDuration, formatTimeRange } from '../../lib/format';
 import { buildAgentPrompt } from '../../lib/prompts';
 import {
+  getMosaicStore,
   isApprovedPick,
   selectPickCounts,
   useMosaicStore,
@@ -28,7 +29,8 @@ import type {
   SelectionItem,
   SelectionStatus,
 } from '../../types/mosaic';
-import { pulledEntryPath } from '../common/actions';
+import { promptContext, pulledEntryPath } from '../common/actions';
+import { AutoApproveToggle, CopyButton } from '../common/ui';
 import { FileArt, Thumb, Waveform, formatTag, isTimed, isVisual } from '../common/media';
 import { releaseMedia } from '../common/player';
 
@@ -72,7 +74,7 @@ const encodePath = (path: string) => path.split('/').map(encodeURIComponent).joi
  * Picks can live on any device, but the store only holds media for the active one. The loopback
  * routes in ARCHITECTURE.md section 5 are enough to rebuild the rest.
  */
-function resolvePickMedia(
+export function resolvePickMedia(
   item: SelectionItem,
   library: Map<string, MediaItem>,
   devices: DeviceInfo[],
@@ -419,6 +421,7 @@ function PickDetail({ item, media, isPlayable }: PickMedia & { item: SelectionIt
             type="button"
             className={`btn ${isApproved ? '' : 'btn-primary'}`}
             aria-pressed={isApproved}
+            title={isApproved ? 'Undo this approval' : 'Approve this pick'}
             onClick={() => void updatePickStatus(item, approveAction(item))}
           >
             {isApproved && <Check size={14} />}
@@ -454,7 +457,7 @@ function beatLabel(item: SelectionItem): string {
 
 /** `01 · Hook` -> `Hook`. The strip numbers beats itself. */
 const beatName = (item: SelectionItem) =>
-  item.role?.replace(/^\d+\s*[·.:-]\s*/, '') || item.filename;
+  item.role?.replace(/^\d+[a-z]?\s*[·.:-]\s*/i, '') || item.filename;
 
 interface StoryboardProps {
   beats: SelectionItem[];
@@ -463,13 +466,17 @@ interface StoryboardProps {
 }
 
 function Storyboard({ beats, currentId, onSelect }: StoryboardProps) {
-  const total = beats.reduce((sum, item) => sum + beatSeconds(item), 0);
+  // Audio may replace a video's soundtrack. Source durations are not a runtime estimate.
+  const sourceTimes = (['video', 'audio'] as const).flatMap((kind) => {
+    const seconds = beats.reduce((sum, item) => sum + (item.kind === kind ? beatSeconds(item) : 0), 0);
+    return seconds > 0 ? [`${Number(seconds.toFixed(2))}s ${kind}`] : [];
+  });
   return (
     <section className="storyboard-section" aria-label="Storyboard">
       <div className="storyboard-header">
         <span>Storyboard</span>
         <span className="tabular">
-          {beats.length > 0 ? `${formatDuration(total)} total` : 'Approve clips to build it'}
+          {beats.length > 0 ? sourceTimes.join(' · ') : 'Approve clips to build it'}
         </span>
       </div>
       {beats.length > 0 && (
@@ -515,6 +522,7 @@ function PickRow({
     <button
       type="button"
       className={`pick-row ${isRemoved ? 'is-removed' : ''}`}
+      title={[item.filename, item.reason].filter(Boolean).join(' · ')}
       aria-pressed={isCurrent}
       onClick={onSelect}
     >
@@ -525,15 +533,14 @@ function PickRow({
         )}
       </span>
       <div className="pick-text">
-        <div className="pick-name truncate">
-          {item.filename}
-          {item.role && <span className="text-secondary"> · {item.role}</span>}
+        <div className="pick-name truncate">{item.role || item.filename}</div>
+        <div className="pick-reason truncate">
+          {item.role ? item.filename : item.reason || STATUS_LABELS[item.status]}
         </div>
-        <div className="pick-reason truncate">{item.reason || STATUS_LABELS[item.status]}</div>
       </div>
       <span className="pick-mark" title={STATUS_LABELS[item.status]}>
         {isApprovedPick(item) && <Check size={14} aria-label={STATUS_LABELS[item.status]} />}
-        {item.status === 'ai_pick' && <span className="status-dot" />}
+        {item.status === 'ai_pick' && <span className="status-dot" role="img" aria-label="Needs review" />}
         {isRemoved && <X size={13} aria-label="Removed" />}
       </span>
     </button>
@@ -553,69 +560,50 @@ const FILTERS: readonly { id: PickFilter; label: string; count: keyof PickCounts
 /* ---------- View ---------- */
 
 function PicksHeader() {
-  const { workspace, devices, coverage, pulling, pullApproved, showToast } = useMosaicStore(
-    (s) => ({
-      workspace: s.workspace,
-      devices: s.devices,
-      coverage: s.selection?.coveragePercent ?? s.agentStatus?.coveragePercent,
-      pulling: s.pulling,
-      pullApproved: s.pullApproved,
-      showToast: s.showToast,
-    }),
-  );
-  const { selected: approved, total, removed } = useMosaicStore(selectPickCounts);
-
-  const copyPrompt = async () => {
-    if (!workspace) return;
-    const prompt = buildAgentPrompt('render_picks', {
-      workspacePath: workspace.path,
-      deviceNames: devices
-        .filter(({ status }) => status === 'ready' || status === 'mtp_fallback')
-        .map(({ name }) => name),
-      approvedCount: approved,
-    });
-    try {
-      await navigator.clipboard.writeText(prompt);
-      showToast('Approval prompt copied. Paste it into your agent.');
-    } catch {
-      showToast('Could not copy the prompt.', 'error');
-    }
-  };
+  const { coverage, busy, pulling, pullApproved } = useMosaicStore((s) => ({
+    coverage: s.selection?.coveragePercent,
+    busy: !s.workspace || s.openingWorkspace || s.approvingAll,
+    pulling: s.pulling,
+    pullApproved: s.pullApproved,
+  }));
+  const { selected, total, removed } = useMosaicStore(selectPickCounts);
 
   return (
     <div className="view-toolbar">
-      <h1 className="view-title">AI Picks</h1>
-      <span className="text-secondary tabular truncate">
-        {approved} of {total - removed} approved
-        {coverage != null && ` · ${Math.round(coverage)}% footage reviewed`}
+      <h1 className="view-title picks-title">AI Picks</h1>
+      <span className="text-secondary tabular truncate" title="Scan coverage measures extracted source ranges.">
+        {selected} of {total - removed} selected
+        {coverage != null && ` · ${coverage}% scan coverage`}
       </span>
       <div className="page-actions push-right">
-        {approved > 0 && (
+        <AutoApproveToggle />
+        {selected > 0 && (
           <button
             type="button"
             className="btn"
-            disabled={pulling}
+            disabled={busy || pulling}
             onClick={() => void pullApproved()}
           >
             {pulling ? 'Copying…' : 'Pull Approved'}
           </button>
         )}
-        <button
-          type="button"
-          className="btn btn-primary"
-          disabled={!workspace || approved === 0}
-          title={approved === 0 ? 'Approve at least one clip first' : undefined}
-          onClick={() => void copyPrompt()}
+        <CopyButton
+          className="btn"
+          disabled={busy || selected === 0}
+          getText={() => buildAgentPrompt('render_picks', promptContext(getMosaicStore()))}
         >
-          Copy Approval Prompt
-        </button>
+          Copy Render Prompt
+        </CopyButton>
       </div>
     </div>
   );
 }
 
 function EmptyPicks() {
-  const setShowCopyPrompt = useMosaicStore((s) => s.setShowCopyPrompt);
+  const { autoApprove, setShowCopyPrompt } = useMosaicStore((s) => ({
+    autoApprove: s.settings.autoApprove,
+    setShowCopyPrompt: s.setShowCopyPrompt,
+  }));
   return (
     <div className="empty-state">
       <div className="empty-icon">
@@ -623,8 +611,8 @@ function EmptyPicks() {
       </div>
       <h1 className="empty-title">No AI picks yet</h1>
       <p className="empty-text">
-        Copy a prompt into T3 Code to have your AI agent inspect your connected media and write
-        .mosaic/selection.json.
+        Open your project and copy a prompt into T3 Code. Your agent’s picks will appear here{' '}
+        {autoApprove ? 'already approved, and you can still remove any of them.' : 'for review.'}
       </p>
       <button
         type="button"
@@ -633,16 +621,19 @@ function EmptyPicks() {
       >
         Copy Prompt for T3 Code
       </button>
+      <AutoApproveToggle />
     </div>
   );
 }
 
 export function AiPicksView() {
-  const { selection, media, devices, bridge } = useMosaicStore((s) => ({
+  const { selection, media, devices, bridge, approveAllPicks, busy } = useMosaicStore((s) => ({
     selection: s.selection,
     media: s.media,
     devices: s.devices,
     bridge: s.bridge,
+    approveAllPicks: s.approveAllPicks,
+    busy: !s.workspace || s.openingWorkspace || s.approvingAll,
   }));
   const counts = useMosaicStore(selectPickCounts);
   const [filter, setFilter] = useState<PickFilter>('all');
@@ -671,20 +662,38 @@ export function AiPicksView() {
   return (
     <>
       <PicksHeader />
-      <div className="tabs" role="group" aria-label="Filter picks">
-        {FILTERS.map(({ id, label, count }) => (
+      <div className="review-toolbar">
+        <div className="tabs" role="group" aria-label="Filter picks">
+          {FILTERS.map(({ id, label, count }) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={filter === id}
+              onClick={() => {
+                setFilter(id);
+                setCursor({ id: current?.mediaId ?? null, index: 0 });
+              }}
+            >
+              {label} <span>{counts[count]}</span>
+            </button>
+          ))}
+        </div>
+        {(filter === 'all' || filter === 'ai_pick') && (
           <button
-            key={id}
             type="button"
-            aria-pressed={filter === id}
-            onClick={() => {
-              setFilter(id);
-              setCursor({ id: current?.mediaId ?? null, index: 0 });
+            className="btn btn-primary"
+            disabled={busy || counts.needsReview === 0}
+            title="Approve all picks that need review. Removed picks stay removed. No files are copied."
+            onClick={async () => {
+              if (await approveAllPicks()) {
+                setFilter((active) => active === 'ai_pick' ? 'all' : active);
+              }
             }}
           >
-            {label} <span>{counts[count]}</span>
+            <CheckCheck size={15} />
+            Approve All{counts.needsReview > 0 && ` (${counts.needsReview})`}
           </button>
-        ))}
+        )}
       </div>
       <div className="split">
         <div className="pick-list pick-list-calm">
@@ -704,7 +713,12 @@ export function AiPicksView() {
             <PickDetail item={current} {...resolve(current)} />
           ) : (
             <div className="empty-state">
-              <p className="empty-text">Nothing to review in this list.</p>
+              <p className="empty-text">
+                {filter === 'ai_pick' ? 'All picks reviewed.' : 'No picks match this filter.'}
+              </p>
+              <button type="button" className="btn" onClick={() => setFilter('all')}>
+                Show All Picks
+              </button>
             </div>
           )}
           <Storyboard

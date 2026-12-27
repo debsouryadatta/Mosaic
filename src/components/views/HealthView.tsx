@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { formatRelativeTime } from '../../lib/format';
+import { describeSystem } from '../../lib/platform';
 import { useMosaicStore } from '../../store/useMosaicStore';
 import type { HealthCheckItem, HealthReport } from '../../types/mosaic';
 import { CopyButton } from '../common/ui';
@@ -59,11 +60,9 @@ function CheckRow({ check }: { check: HealthCheckItem }) {
 }
 
 function summaryLine({ systemSummary }: HealthReport): string {
-  const { arch, osVersion, bridgeLatencyMs, workspaceFilesReady } = systemSummary;
-  const isAppleSilicon = arch === 'arm64' || arch === 'aarch64';
+  const { bridgeLatencyMs, workspaceFilesReady } = systemSummary;
   return [
-    isAppleSilicon ? 'Apple Silicon arm64' : arch,
-    osVersion,
+    describeSystem(systemSummary),
     `Bridge ${bridgeLatencyMs < 10 ? bridgeLatencyMs.toFixed(1) : Math.round(bridgeLatencyMs)} ms`,
     workspaceFilesReady
       ? 'Workspace AGENTS.md & SKILL.md active ✓'

@@ -1,8 +1,8 @@
 import { Cable, HardDrive, Lock, SunMoon, Zap, type LucideIcon } from 'lucide-react';
 import { useEffect, useState, type CSSProperties, type ReactNode } from 'react';
 import { formatBytes } from '../../lib/format';
-import { resolveTheme, useMosaicStore } from '../../store/useMosaicStore';
-import { TEMP_FOLDER, THEMES, chooseTheme } from '../common/actions';
+import { resolveTheme, selectPlatform, useMosaicStore } from '../../store/useMosaicStore';
+import { PULLED_FOLDER, TEMP_FOLDER, THEMES, chooseTheme } from '../common/actions';
 import { CopyButton, Switch } from '../common/ui';
 
 interface RowProps {
@@ -48,9 +48,9 @@ function Appearance() {
         ))}
       </div>
       <div className="group">
-        <Row title="Match macOS Appearance">
+        <Row title="Match System Appearance">
           <Switch
-            label="Match macOS Appearance"
+            label="Match System Appearance"
             checked={settings.matchSystemAppearance}
             onChange={(matchSystemAppearance) => void updateSettings({ matchSystemAppearance })}
           />
@@ -177,8 +177,8 @@ function Performance() {
         </Row>
       </div>
       <p className="settings-note">
-        Each player releases its video on close, and clips stream straight from the device in small
-        ranges.
+        Each player releases its video on close. Devices that support seeking stream in small
+        ranges. Android MTP buffers the clip you play in the temporary cache.
       </p>
     </>
   );
@@ -190,20 +190,32 @@ const SCAFFOLD = [
   'AGENTS.md',
   'CLAUDE.md',
   '.agents/skills/media-curator/SKILL.md',
+  '.claude/skills/media-curator/SKILL.md',
   '.mosaic/',
 ] as const;
 
 function AgentBridge() {
-  const { baseUrl, workspace, filesReady, checking, runHealth, revealInFinder } = useMosaicStore(
-    (s) => ({
-      baseUrl: s.bridge?.baseUrl,
-      workspace: s.workspace,
-      filesReady: s.health?.systemSummary.workspaceFilesReady,
-      checking: s.checkingHealth,
-      runHealth: s.runHealth,
-      revealInFinder: s.revealInFinder,
-    }),
-  );
+  const {
+    baseUrl,
+    workspace,
+    filesReady,
+    checking,
+    autoApprove,
+    revealLabel,
+    runHealth,
+    revealInFinder,
+    updateSettings,
+  } = useMosaicStore((s) => ({
+    baseUrl: s.bridge?.baseUrl,
+    workspace: s.workspace,
+    filesReady: s.health?.systemSummary.workspaceFilesReady,
+    checking: s.checkingHealth,
+    autoApprove: s.settings.autoApprove,
+    revealLabel: selectPlatform(s).revealLabel,
+    runHealth: s.runHealth,
+    revealInFinder: s.revealInFinder,
+    updateSettings: s.updateSettings,
+  }));
   const workspacePath = workspace?.path;
 
   // The health report knows whether the agent files exist in the project that is open now.
@@ -218,38 +230,59 @@ function AgentBridge() {
         : 'Not found';
 
   return (
-    <div className="group">
-      <Row title="Local Endpoint" detail={<code className="mono">{baseUrl ?? 'Not running'}</code>}>
-        {baseUrl && (
-          <CopyButton className="link" getText={() => baseUrl}>
-            Copy
-          </CopyButton>
-        )}
-      </Row>
-      <Row
-        title="Workspace"
-        detail={
-          <code className="mono" title={workspacePath}>
-            {workspacePath ?? 'No project open'}
-          </code>
-        }
-      >
-        {workspacePath && (
-          <button
-            type="button"
-            className="link"
-            onClick={() => void revealInFinder(workspacePath)}
-          >
-            Reveal
-          </button>
-        )}
-      </Row>
-      {SCAFFOLD.map((file) => (
-        <Row key={file} title={<code className="mono">{file}</code>}>
-          <span className="group-row-detail">{fileStatus}</span>
+    <>
+      <div className="group">
+        <Row
+          title="Auto-Approve AI Picks"
+          detail={<code className="mono">.mosaic/settings.json</code>}
+        >
+          <Switch
+            label="Auto-Approve AI Picks"
+            checked={autoApprove}
+            onChange={(next) => void updateSettings({ autoApprove: next })}
+          />
         </Row>
-      ))}
-    </div>
+      </div>
+      <p className="settings-note settings-note-spaced">
+        When on (default), agents automatically approve their proposed picks, copy verified
+        originals into <code className="mono">{PULLED_FOLDER}</code>, and render without waiting for
+        manual review. Turn off to review picks manually before copying. Connected devices always
+        remain strictly read-only.
+      </p>
+      <div className="group">
+        <Row title="Local Endpoint" detail={<code className="mono">{baseUrl ?? 'Not running'}</code>}>
+          {baseUrl && (
+            <CopyButton className="link" getText={() => baseUrl}>
+              Copy
+            </CopyButton>
+          )}
+        </Row>
+        <Row
+          title="Workspace"
+          detail={
+            <code className="mono" title={workspacePath}>
+              {workspacePath ?? 'No project open'}
+            </code>
+          }
+        >
+          {workspacePath && (
+            <button
+              type="button"
+              className="link"
+              title={revealLabel}
+              onClick={() => void revealInFinder(workspacePath)}
+            >
+              Reveal
+            </button>
+          )}
+        </Row>
+        {SCAFFOLD.map((file) => (
+          <Row key={file} title={<code className="mono">{file}</code>}>
+            <span className="group-row-detail">{fileStatus}</span>
+          </Row>
+        ))}
+      </div>
+    </>
   );
 }
 

@@ -15,7 +15,7 @@ import { SelectedView } from './components/views/SelectedView';
 import { SettingsView } from './components/views/SettingsView';
 import { StorageView } from './components/views/StorageView';
 import { WelcomeView } from './components/views/WelcomeView';
-import { getMosaicStore, resolveTheme, useMosaicStore } from './store/useMosaicStore';
+import { getMosaicStore, resolveTheme, selectPlatform, useMosaicStore } from './store/useMosaicStore';
 // main.tsx loads tokens.css and app.css after this file, so overrides here need more specificity.
 import './styles/views-b.css';
 import type { ActiveView } from './types/mosaic';
@@ -84,12 +84,18 @@ const VIEW_KEYS: Record<string, ActiveView> = {
   ',': 'settings',
 };
 
-/** Returns true when the key was used. ⌘H stays with macOS, which uses it to hide the app. */
+/**
+ * Returns true when the key was used. Shortcuts use ⌘ on macOS and Ctrl elsewhere. ⌘H stays with
+ * macOS, which uses it to hide the app.
+ */
 function handleShortcut(event: KeyboardEvent): boolean {
   if (event.key === 'Escape') return !event.isComposing && closeTopOverlay();
-  if (!event.metaKey || event.ctrlKey || event.altKey) return false;
-
   const store = getMosaicStore();
+  const { isMac } = selectPlatform(store);
+  const modifier = isMac ? event.metaKey : event.ctrlKey;
+  const otherModifier = isMac ? event.ctrlKey : event.metaKey;
+  if (!modifier || otherModifier || event.altKey) return false;
+
   const key = event.key.toLowerCase();
   if (event.shiftKey) {
     if (key === 'h') navigate('health');

@@ -129,7 +129,7 @@ svg.lucide {
   align-items: center;
   gap: 6px;
   height: var(--titlebar-height);
-  padding: 0 12px 0 var(--traffic-lights-width);
+  padding: 0 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--titlebar-bg);
   font-size: var(--text-md);
@@ -734,14 +734,27 @@ kbd,
   white-space: nowrap;
 }
 
-/* Underlined filter tabs. */
-.tabs {
+/* Keep the review action visible even when many digits widen the filters. */
+.review-toolbar {
   display: flex;
   flex: none;
-  gap: 26px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
   height: 42px;
   padding: 0 var(--gutter);
   border-bottom: 1px solid var(--border-subtle);
+}
+
+.tabs {
+  display: flex;
+  align-self: stretch;
+  gap: clamp(14px, 2vw, 26px);
+  overflow-x: auto;
+}
+
+.tabs button:focus-visible {
+  outline-offset: -2px;
 }
 
 .tabs button {
@@ -1513,6 +1526,7 @@ kbd,
   flex-direction: column;
   min-width: 0;
   padding: 18px var(--gutter) 0;
+  overflow-y: auto;
 }
 
 .pick-detail .video-stage {

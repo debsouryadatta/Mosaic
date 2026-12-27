@@ -5,6 +5,7 @@
  * same object and never change identity. Call `startMosaicStore()` once before rendering.
  */
 import { useRef, useSyncExternalStore } from 'react';
+import { getPlatform, type PlatformInfo } from '../lib/platform';
 import * as api from '../lib/tauri';
 import type {
   ActiveView,
@@ -70,6 +71,7 @@ export interface MosaicState {
   storage: StorageInventory | null;
   health: HealthReport | null;
   checkingHealth: boolean;
+  approvingAll: boolean;
   pulling: boolean;
 
   activeView: ActiveView;
@@ -100,6 +102,8 @@ export interface MosaicActions {
     target: MediaItem | SelectionItem | string,
     action: PickAction,
   ) => Promise<boolean>;
+  /** Approves the pending AI picks from the review screen in a single save. */
+  approveAllPicks: () => Promise<boolean>;
   /** Copies the given picks, or every approved pick when omitted. */
   pullApproved: (mediaIds?: string[]) => Promise<PullResult | null>;
 
@@ -206,7 +210,7 @@ const THEME_PAIRS: Record<ThemePreset, { dark: ThemePreset; light: ThemePreset }
 };
 const systemDark = window.matchMedia('(prefers-color-scheme: dark)');
 
-/** The preset on screen, after "Match macOS Appearance" picks the light or dark sibling. */
+/** The preset on screen, after "Match System Appearance" picks the light or dark sibling. */
 export function resolveTheme(settings: AppSettings): ThemePreset {
   if (!settings.matchSystemAppearance) return settings.theme;
   return THEME_PAIRS[settings.theme][systemDark.matches ? 'dark' : 'light'];
@@ -234,7 +238,7 @@ function restoreCachedTheme(): void {
 
 /* ---------- Devices, folders, media ---------- */
 
-/** True when a media item plays from this Mac instead of a device. */
+/** True when a media item plays from this computer instead of a device. */
 export const isLocalCopy = (media: MediaItem): boolean => media.streamUrl.includes('/local/file?');
 
 const isBrowsable = (device: DeviceInfo) =>
@@ -302,7 +306,7 @@ function applyDevices(devices: DeviceInfo[]): void {
   const previous = selectActiveDevice(store);
   setState({ devices });
 
-  // A copy on this Mac keeps playing without the device it came from.
+  // A copy on this computer keeps playing without the device it came from.
   const preview = store.previewMedia;
   if (preview && !isLocalCopy(preview)) {
     const source = devices.find((device) => device.id === preview.deviceId);
@@ -480,6 +484,32 @@ async function updatePickStatus(
   return save;
 }
 
+async function approveAllPicks(): Promise<boolean> {
+  if (!store.workspace || store.openingWorkspace || store.approvingAll) return false;
+  const ids = store.selection?.items.filter((item) => item.status === 'ai_pick').map((item) => item.mediaId);
+  if (!ids?.length) return false;
+
+  // A note may be saving on blur. Queue behind it, and keep later edits and project
+  // switches behind this request. The native command checks which IDs are still pending.
+  setState({ approvingAll: true });
+  const save = selectionQueue.then(async () => {
+    try {
+      const [saved, count] = await api.approvePending(ids);
+      claim('selection');
+      applySelection(saved);
+      showToast(count ? `Approved ${count} ${count === 1 ? 'pick' : 'picks'}.` : 'No pending picks left to approve.');
+      return true;
+    } catch (error) {
+      reportError(error);
+      return false;
+    } finally {
+      setState({ approvingAll: false });
+    }
+  });
+  selectionQueue = save;
+  return save;
+}
+
 async function pullApproved(mediaIds?: string[]): Promise<PullResult | null> {
   if (store.pulling) return null;
   setState({ pulling: true });
@@ -585,7 +615,12 @@ async function openWorkspace(path?: string): Promise<boolean> {
       storage: null,
       activeView: 'library',
     });
-    await Promise.all([loadWorkspaceFiles(), refreshRecentWorkspaces()]);
+    await Promise.all([
+      loadWorkspaceFiles(),
+      refreshRecentWorkspaces(),
+      // The project can carry its own .mosaic/settings.json.
+      refresh('settings', api.getSettings, applySettings),
+    ]);
     return true;
   } catch (error) {
     reportError(error);
@@ -609,27 +644,35 @@ async function runHealth(): Promise<void> {
   }
 }
 
+/** Changes that are still being saved. They stay on screen when an agent changes something else. */
+let pendingSettings: Partial<AppSettings>[] = [];
+let settingsQueue: Promise<unknown> = Promise.resolve();
+
 function applySettings(settings: AppSettings): void {
-  setState({ settings });
+  setState({ settings: Object.assign({}, settings, ...pendingSettings) });
   applyTheme();
 }
 
-let settingsQueue: Promise<unknown> = Promise.resolve();
-
 async function updateSettings(patch: Partial<AppSettings>): Promise<boolean> {
   const isCurrent = claim('settings');
-  applySettings({ ...store.settings, ...patch });
+  pendingSettings.push(patch);
+  applySettings(store.settings);
+  const settle = () => {
+    pendingSettings = pendingSettings.filter((pending) => pending !== patch);
+  };
 
   const save = settingsQueue.then(async () => {
     try {
       // Merge onto the saved file, so defaults still on screen can never overwrite real values.
       const saved = await api.updateSettings({ ...(await api.getSettings()), ...patch });
+      settle();
       if (isCurrent()) applySettings(saved);
       if (patch.thumbnailCacheCapMb !== undefined) void refreshStorage();
       return true;
     } catch (error) {
+      settle();
       reportError(error);
-      if (isCurrent()) await refresh('settings', api.getSettings, applySettings);
+      await refresh('settings', api.getSettings, applySettings);
       return false;
     }
   });
@@ -666,6 +709,7 @@ const actions: MosaicActions = {
   refreshMedia: loadLibrary,
   addLocalFolder,
   updatePickStatus,
+  approveAllPicks,
   pullApproved,
   refreshStorage,
   clearStorageBucket,
@@ -704,6 +748,7 @@ let store: MosaicStore = {
   storage: null,
   health: null,
   checkingHealth: false,
+  approvingAll: false,
   pulling: false,
   activeView: 'welcome',
   previewMedia: null,
@@ -752,6 +797,10 @@ export function useMosaicStore<T>(selector?: (store: MosaicStore) => T): T | Mos
 
 export const selectActiveDevice = (state: MosaicState): DeviceInfo | null =>
   state.devices.find((device) => device.id === state.activeDeviceId) ?? null;
+
+/** Shortcuts and file manager names for the system Mosaic runs on. */
+export const selectPlatform = (state: MosaicState): PlatformInfo =>
+  getPlatform(state.health?.systemSummary.os);
 
 export interface PickCounts {
   total: number;
@@ -804,6 +853,10 @@ async function subscribeToEvents(): Promise<void> {
     api.onStorageUpdated((storage) => {
       claim('storage');
       setState({ storage });
+    }),
+    api.onSettingsUpdated((settings) => {
+      claim('settings');
+      applySettings(settings);
     }),
   ]);
 }

@@ -18,9 +18,16 @@ export function formatDuration(sec: number | null | undefined): string {
     : `${pad(minutes)}:${pad(seconds)}`;
 }
 
-/** `(13, 25)` -> `00:13–00:25`. */
+/** Keep subsecond highlights distinct, including very short frame holds. */
+function formatCutTime(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return '';
+  const ms = Math.round(sec * 1000);
+  const fraction = String(ms % 1000).padStart(3, '0').replace(/0+$/, '');
+  return formatDuration(ms / 1000) + (fraction ? `.${fraction}` : '');
+}
+
 export function formatTimeRange(start: number, end: number): string {
-  return `${formatDuration(start)}–${formatDuration(end)}`;
+  return `${formatCutTime(start)}–${formatCutTime(end)}`;
 }
 
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'] as const;

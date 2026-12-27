@@ -10,15 +10,15 @@ import {
   promptContext,
   type Revision,
 } from '../common/actions';
-import { CopyButton, Switch, useModalFocus } from '../common/ui';
+import { AutoApproveToggle, CopyButton, Switch, useModalFocus } from '../common/ui';
 
 function buildRevisionPrompt(workspacePath: string, revision: Revision, change: string): string {
   const at = revision.atSec >= 1 ? ` At ${formatDuration(revision.atSec)}:` : '';
   return [
-    `Open ${workspacePath} and follow AGENTS.md.`,
+    `Open ${workspacePath} and follow AGENTS.md and the media-curator skill.`,
     `Revise ${revision.file}.${at} ${change.trim() || '[describe the change]'}`,
     'Keep everything else as it is, including my notes and the storyboard order. Devices are read-only.',
-    'Save it as a new version in .mosaic/output and keep the current file, then clear .mosaic/temp_cache.',
+    'Use only approved or user-added sources. Verify the new version and save it in .mosaic/output/ alongside the original. Finish with media-bridge clean-temp --workspace .',
   ].join('\n\n');
 }
 
@@ -97,6 +97,16 @@ function Sheet() {
               </label>
             )}
             <p className="prompt-text">{buildPrompt()}</p>
+            {!revision && preset !== 'render_picks' && (
+              <div className="prompt-approval">
+                <AutoApproveToggle />
+                <span className="text-secondary text-sm truncate">
+                  {store.settings.autoApprove
+                    ? 'The agent copies and renders on its own.'
+                    : 'The agent stops for your review.'}
+                </span>
+              </div>
+            )}
           </>
         ) : (
           <div className="prompt-text">
@@ -117,20 +127,22 @@ function Sheet() {
         )}
 
         <footer className="prompt-footer">
-          {!revision && (
+          {!revision && preset !== 'render_picks' && (
             <div className="prompt-filter" title={scope ?? 'Open a device in the library first'}>
               <Switch
-                label="Current filter only"
+                label="Current device or folder only"
                 checked={filterOnly && scope !== null}
                 disabled={scope === null}
                 onChange={setFilterOnly}
               />
-              <span className="truncate">Current filter only</span>
+              <span className="truncate">
+                {store.browseMode === 'folders' && store.activeFolderPath ? 'This folder only' : 'This device only'}
+              </span>
             </div>
           )}
           <CopyButton
             className="btn btn-primary push-right prompt-copy"
-            disabled={!workspacePath || (revision !== null && !change.trim())}
+            disabled={!workspacePath || (revision ? !change.trim() : preset === 'render_picks' && (!approved || store.approvingAll))}
             getText={buildPrompt}
           >
             Copy Prompt

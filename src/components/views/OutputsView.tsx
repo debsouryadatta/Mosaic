@@ -1,7 +1,12 @@
 import { Film } from 'lucide-react';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { formatBytes, formatDuration, formatRelativeTime } from '../../lib/format';
-import { getMosaicStore, useMosaicStore } from '../../store/useMosaicStore';
+import {
+  getMosaicStore,
+  selectPickCounts,
+  selectPlatform,
+  useMosaicStore,
+} from '../../store/useMosaicStore';
 import type { OutputFile } from '../../types/mosaic';
 import {
   OUTPUT_FOLDER,
@@ -96,6 +101,7 @@ function Studio({ output }: { output: OutputFile }) {
       showToast: s.showToast,
     }),
   );
+  const { revealLabel } = useMosaicStore(selectPlatform);
   /** `null` shows the render in its own shape. */
   const [framing, setFraming] = useState<Framing | null>(null);
   const [guides, setGuides] = useState<boolean | null>(null);
@@ -169,6 +175,7 @@ function Studio({ output }: { output: OutputFile }) {
           <button
             type="button"
             className="btn-quiet"
+            title={revealLabel}
             onClick={() => void revealInFinder(output.path)}
           >
             Reveal
@@ -217,9 +224,11 @@ function Studio({ output }: { output: OutputFile }) {
 /* ---------- View ---------- */
 
 export function OutputsView() {
-  const { outputs, setShowCopyPrompt } = useMosaicStore((s) => ({
+  const { needsReview, selected } = useMosaicStore(selectPickCounts);
+  const { outputs, setShowCopyPrompt, setActiveView } = useMosaicStore((s) => ({
     outputs: s.outputs,
     setShowCopyPrompt: s.setShowCopyPrompt,
+    setActiveView: s.setActiveView,
   }));
   const [activePath, setActivePath] = useState(getRequestedOutput);
 
@@ -232,11 +241,21 @@ export function OutputsView() {
         <Film size={36} className="text-secondary" />
         <h1 className="empty-title">No rendered outputs yet</h1>
         <p className="empty-text">
-          Approve your picks and ask your AI agent in T3 Code to render into {OUTPUT_FOLDER}.
+          {needsReview > 0
+            ? 'Open AI Picks to approve one suggestion or use Approve All for the remaining picks.'
+            : selected > 0
+              ? 'Copy the render prompt into T3 Code to edit the selected files. Finished videos appear here.'
+              : 'Copy a prompt into T3 Code to get suggestions for your first edit.'}
         </p>
-        <button type="button" className="btn" onClick={() => setShowCopyPrompt(true)}>
-          Copy Prompt
-        </button>
+        {needsReview > 0 ? (
+          <button type="button" className="btn" onClick={() => setActiveView('ai-picks')}>
+            Review AI Picks ({needsReview})
+          </button>
+        ) : (
+          <button type="button" className="btn" onClick={() => setShowCopyPrompt(true)}>
+            {selected > 0 ? 'Open Render Prompt' : 'Copy Prompt'}
+          </button>
+        )}
       </div>
     );
   }

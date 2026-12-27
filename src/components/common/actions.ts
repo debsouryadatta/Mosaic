@@ -32,7 +32,7 @@ export const THEMES: readonly { id: ThemePreset; label: string; short: string; h
 
 export function chooseTheme(theme: ThemePreset): void {
   const { settings, updateSettings } = getMosaicStore();
-  // While matching macOS, the light or dark sibling of the chosen preset could show instead.
+  // While matching the system, the light or dark sibling of the chosen preset could show instead.
   const matchSystemAppearance =
     settings.matchSystemAppearance && resolveTheme({ ...settings, theme }) === theme;
   void updateSettings({ theme, matchSystemAppearance });
@@ -63,13 +63,18 @@ export function openOutput(path: string): void {
 export const entryPath = (bucket: StorageBucketInfo, entry: StorageEntry) =>
   `${bucket.path}/${entry.relativePath}`;
 
+/** Windows paths use backslashes. Elsewhere a backslash can be part of a name, so it stays. */
+const withSlashes = (path: string) =>
+  /^([a-z]:)?\\/i.test(path) ? path.replaceAll('\\', '/') : path;
+
 /** Path of an output inside `.mosaic/output/`, as `deleteStorageEntry` expects it. */
 export function outputRelativePath(output: OutputFile, storage: StorageInventory | null): string {
-  const root = storage && `${storage.outputs.path}/`;
-  if (root && output.path.startsWith(root)) return output.path.slice(root.length);
+  const path = withSlashes(output.path);
+  const root = storage && `${withSlashes(storage.outputs.path)}/`;
+  if (root && path.startsWith(root)) return path.slice(root.length);
   const folder = `/${OUTPUT_FOLDER}`;
-  const at = output.path.lastIndexOf(folder);
-  return at >= 0 ? output.path.slice(at + folder.length) : output.name;
+  const at = path.lastIndexOf(folder);
+  return at >= 0 ? path.slice(at + folder.length) : output.name;
 }
 
 /* ---------- Copy Prompt ---------- */
@@ -111,6 +116,7 @@ export function promptContext(state: MosaicState, filterScope: string | null = n
       .map(({ name }) => name),
     approvedCount: selectPickCounts(state).selected,
     filterScope,
+    autoApprove: state.settings.autoApprove,
   };
 }
 
@@ -130,7 +136,7 @@ const KIND_BY_EXTENSION = new Map(
 export interface LocalCopy {
   entry: StorageEntry;
   pick: SelectionItem | null;
-  /** Opens the copy on this Mac. Null when the bridge has no URL for it. */
+  /** Opens the copy on this computer. Null when the bridge has no URL for it. */
   media: MediaItem | null;
 }
 

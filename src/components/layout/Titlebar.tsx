@@ -10,7 +10,7 @@ import {
   Search,
 } from 'lucide-react';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import { useMosaicStore } from '../../store/useMosaicStore';
+import { selectPlatform, useMosaicStore } from '../../store/useMosaicStore';
 import '../../styles/views-a.css';
 import { toggleSidebar, useSidebarCollapsed } from './Sidebar';
 
@@ -59,8 +59,9 @@ export function Popover({ label, className, onClose, children }: PopoverProps) {
 }
 
 function WorkspaceMenu({ onClose }: { onClose: () => void }) {
-  const { workspace, recents, defaultDir, openWorkspace, revealInFinder, showToast } =
+  const { workspace, recents, defaultDir, revealLabel, openWorkspace, revealInFinder, showToast } =
     useMosaicStore((s) => ({
+      revealLabel: selectPlatform(s).revealLabel,
       workspace: s.workspace,
       recents: s.recentWorkspaces,
       defaultDir: s.settings.defaultWorkspaceDir,
@@ -123,7 +124,7 @@ function WorkspaceMenu({ onClose }: { onClose: () => void }) {
         <span className="menu-icon">
           <FolderCog size={14} />
         </span>
-        Use Repo ./workspace
+        Open Project Workspace
       </button>
       {workspace && (
         <>
@@ -136,7 +137,7 @@ function WorkspaceMenu({ onClose }: { onClose: () => void }) {
             <span className="menu-icon">
               <FolderOpen size={14} />
             </span>
-            Reveal in Finder
+            {revealLabel}
           </button>
           <button type="button" className="menu-item" onClick={run(() => copyPath(workspace.path))}>
             <span className="menu-icon">
@@ -153,6 +154,7 @@ function WorkspaceMenu({ onClose }: { onClose: () => void }) {
 export function Titlebar() {
   const [menuOpen, setMenuOpen] = useState(false);
   const collapsed = useSidebarCollapsed();
+  const { isMac, modKey } = useMosaicStore(selectPlatform);
   const { workspaceName, setShowCommandPalette, setShowReadOnlySheet, setShowCopyPrompt } =
     useMosaicStore((s) => ({
       workspaceName: s.workspace?.name,
@@ -163,7 +165,7 @@ export function Titlebar() {
 
   return (
     // WKWebView only drags from elements that carry the attribute, so the spacer needs it too.
-    <header className="titlebar titlebar-inset" data-tauri-drag-region>
+    <header className={`titlebar ${isMac ? 'titlebar-inset' : ''}`} data-tauri-drag-region>
       <button
         type="button"
         className="btn-icon"
@@ -196,7 +198,7 @@ export function Titlebar() {
         onClick={() => setShowCommandPalette(true)}
       >
         <Search size={14} />
-        ⌘K
+        {modKey}K
       </button>
       <button type="button" className="btn-quiet" onClick={() => setShowReadOnlySheet(true)}>
         <Lock size={13} />

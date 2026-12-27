@@ -19,10 +19,14 @@ export type DeviceKind = 'iphone' | 'volume' | 'android_adb' | 'android_mtp' | '
 
 export type DeviceProtocol =
   | 'AFC + ImageCaptureCore'
+  | 'AFC (USB)'
   | 'macOS Volume'
+  | 'Linux Volume'
+  | 'Windows Volume'
   | 'ADB'
   | 'MTP (Plug & Play)'
-  | 'Local Folder';
+  | 'Local Folder'
+  | (string & {});
 
 export type DeviceStatus = 'ready' | 'locked' | 'mtp_fallback' | 'disconnected' | 'error';
 
@@ -124,6 +128,8 @@ export type AgentState =
 
 export interface CoverageEntry {
   filename: string;
+  deviceId?: Maybe<string>;
+  relativePath?: Maybe<string>;
   durationSec?: Maybe<number>;
   percentScanned: number;
   keyframes: boolean;
@@ -230,7 +236,11 @@ export type HealthCheckId =
   | 'adb'
   | 'libmtp'
   | 'volumes'
-  | 'bridge';
+  | 'bridge'
+  | 'usbmuxd'
+  | 'photo_tools'
+  | 'editing_tools'
+  | (string & {});
 
 export interface HealthCheckItem {
   id: HealthCheckId;
@@ -245,7 +255,9 @@ export interface HealthCheckItem {
 
 export interface SystemSummary {
   arch: string;
+  os?: 'macos' | 'linux' | 'windows' | (string & {});
   osVersion: string;
+  mode?: 'desktop' | 'headless' | (string & {});
   ramMb: number;
   bridgeUrl: string;
   bridgeLatencyMs: number;
@@ -275,6 +287,8 @@ export interface AppSettings {
   autoClearTempOnQuit: boolean;
   tempWarningGb: number;
   defaultWorkspaceDir: string;
+  /** Agent proposals are approved as they are written, so agents do not wait for a review. */
+  autoApprove: boolean;
 }
 
 /* ---------- Workspaces and pulls ----------

@@ -17,7 +17,13 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { formatBytes, formatDuration } from '../../lib/format';
-import { resolveTheme, selectPickCounts, useMosaicStore } from '../../store/useMosaicStore';
+import {
+  resolveTheme,
+  selectPickCounts,
+  selectPlatform,
+  useMosaicStore,
+} from '../../store/useMosaicStore';
+import type { PlatformInfo } from '../../lib/platform';
 import type { ActiveView } from '../../types/mosaic';
 import { THEMES, chooseTheme } from '../common/actions';
 import { KIND_LABELS, isTimed, mediaIcon } from '../common/media';
@@ -39,18 +45,18 @@ interface Command {
   run: () => unknown;
 }
 
-const SHORTCUTS: readonly [string, string][] = [
+const shortcutList = ({ modKey, shiftKey }: PlatformInfo): readonly [string, string][] => [
   ['Play / pause', 'Space'],
   ['Back 5s, pause, ahead 5s', 'J K L'],
   ['Previous / next clip in preview', '← →'],
   ['Approve clip', 'A'],
   ['Remove clip', 'X'],
   ['Library inspector', 'I'],
-  ['Switch views', '⌘1 – ⌘5'],
-  ['Command palette', '⌘K'],
-  ['Copy prompt', '⌘⇧C'],
-  ['System Health', '⌘⇧H'],
-  ['Settings', '⌘,'],
+  ['Switch views', `${modKey}1 – ${modKey}5`],
+  ['Command palette', `${modKey}K`],
+  ['Copy prompt', `${modKey}${shiftKey}C`],
+  ['System Health', `${modKey}${shiftKey}H`],
+  ['Settings', `${modKey},`],
   ['Close', 'Esc'],
 ];
 
@@ -60,6 +66,7 @@ function useCommands(query: string): Command[] {
   const store = useMosaicStore();
   const { media, recentWorkspaces, workspace, storage, settings } = store;
   const theme = resolveTheme(settings);
+  const { modKey, shiftKey } = selectPlatform(store);
 
   // Scans the whole library, so it only runs when the query or the library changes.
   const clips = useMemo(
@@ -79,7 +86,7 @@ function useCommands(query: string): Command[] {
       id: 'copy-prompt',
       label: 'Copy Prompt for T3 Code',
       Icon: Copy,
-      shortcut: '⌘⇧C',
+      shortcut: `${modKey}${shiftKey}C`,
       keywords: 'agent codex claude reel short film',
       run: () => store.setShowCopyPrompt(true),
     },
@@ -96,13 +103,13 @@ function useCommands(query: string): Command[] {
         }
       },
     },
-    { id: 'library', label: 'Go to Library', Icon: Images, shortcut: '⌘1', run: go('library') },
+    { id: 'library', label: 'Go to Library', Icon: Images, shortcut: `${modKey}1`, run: go('library') },
     {
       id: 'ai-picks',
       label: 'Go to AI Picks',
       Icon: Sparkle,
       detail: String(counts.total - counts.removed),
-      shortcut: '⌘2',
+      shortcut: `${modKey}2`,
       keywords: 'review approve',
       run: go('ai-picks'),
     },
@@ -111,7 +118,7 @@ function useCommands(query: string): Command[] {
       label: 'Go to Selected',
       Icon: CircleCheck,
       detail: String(counts.selected),
-      shortcut: '⌘3',
+      shortcut: `${modKey}3`,
       keywords: 'copied originals pull',
       run: go('selected'),
     },
@@ -120,7 +127,7 @@ function useCommands(query: string): Command[] {
       label: 'Go to Outputs',
       Icon: Film,
       detail: String(store.outputs.length),
-      shortcut: '⌘4',
+      shortcut: `${modKey}4`,
       keywords: 'renders reels videos',
       run: go('outputs'),
     },
@@ -129,7 +136,7 @@ function useCommands(query: string): Command[] {
       label: 'Go to Storage',
       Icon: HardDrive,
       detail: storage ? formatBytes(storage.totalLocalBytes) : undefined,
-      shortcut: '⌘5',
+      shortcut: `${modKey}5`,
       keywords: 'cleanup space cache',
       run: go('storage'),
     },
@@ -137,7 +144,7 @@ function useCommands(query: string): Command[] {
       id: 'health',
       label: 'Open System Health',
       Icon: Stethoscope,
-      shortcut: '⌘⇧H',
+      shortcut: `${modKey}${shiftKey}H`,
       keywords: 'diagnostics ffmpeg adb check',
       run: go('health'),
     },
@@ -156,7 +163,7 @@ function useCommands(query: string): Command[] {
       id: 'settings',
       label: 'Open Settings',
       Icon: Settings,
-      shortcut: '⌘,',
+      shortcut: `${modKey},`,
       keywords: 'preferences',
       searchOnly: true,
       run: go('settings'),
@@ -244,6 +251,7 @@ function Palette() {
   const [cursor, setCursor] = useState(0);
   const [showShortcuts, setShowShortcuts] = useState(false);
   const setShowCommandPalette = useMosaicStore((s) => s.setShowCommandPalette);
+  const platform = useMosaicStore(selectPlatform);
   const inputRef = useModalFocus<HTMLInputElement>();
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -329,7 +337,7 @@ function Palette() {
 
         {showShortcuts ? (
           <dl className="palette-list shortcut-list">
-            {SHORTCUTS.map(([label, keys]) => (
+            {shortcutList(platform).map(([label, keys]) => (
               <div key={label}>
                 <dt>{label}</dt>
                 <dd>

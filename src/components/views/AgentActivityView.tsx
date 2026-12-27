@@ -1,7 +1,7 @@
 import { ChevronRight } from 'lucide-react';
 import { useState } from 'react';
 import { formatBytes, formatDuration, formatRelativeTime } from '../../lib/format';
-import { useMosaicStore } from '../../store/useMosaicStore';
+import { selectPickCounts, useMosaicStore } from '../../store/useMosaicStore';
 import type { AgentState, StatusFile, StorageEntry } from '../../types/mosaic';
 import { Disclosure } from '../common/ui';
 import { isAgentActive } from '../layout/StatusBar';
@@ -27,8 +27,9 @@ function CoverageLog({ status }: { status: StatusFile }) {
       {status.coverage.length === 0 && (
         <p className="text-secondary text-sm">No clips have been scanned yet.</p>
       )}
-      {status.coverage.map((clip) => {
+      {status.coverage.map((clip, index) => {
         const evidence = [
+          clip.relativePath,
           formatDuration(clip.durationSec),
           clip.keyframes && 'keyframes',
           clip.audioWav && 'audio',
@@ -36,7 +37,7 @@ function CoverageLog({ status }: { status: StatusFile }) {
         ];
         return (
           <div
-            key={clip.filename}
+            key={`${clip.deviceId ?? ''}:${clip.relativePath ?? index}`}
             className="coverage-row"
             title={evidence.filter(Boolean).join(' · ')}
           >
@@ -47,11 +48,11 @@ function CoverageLog({ status }: { status: StatusFile }) {
               aria-label={`${clip.filename} scanned`}
               aria-valuemin={0}
               aria-valuemax={100}
-              aria-valuenow={Math.round(clip.percentScanned)}
+              aria-valuenow={clip.percentScanned}
             >
               <span style={{ width: `${clampPercent(clip.percentScanned)}%` }} />
             </span>
-            <span className="coverage-value">{Math.round(clip.percentScanned)}%</span>
+            <span className="coverage-value">{formatPercent(clip.percentScanned)}</span>
           </div>
         );
       })}
@@ -91,7 +92,7 @@ function ProgressCard({ status }: { status: StatusFile | null }) {
   const percent = clampPercent(status.progressPercent);
   const skipped = status.skippedSegments;
   const coverage = [
-    status.coveragePercent != null && `${formatPercent(status.coveragePercent)} footage reviewed`,
+    status.coveragePercent != null && `${formatPercent(status.coveragePercent)} scan coverage`,
     skipped != null && `${skipped} skipped ${skipped === 1 ? 'segment' : 'segments'}`,
   ].filter(Boolean);
 
@@ -104,8 +105,9 @@ function ProgressCard({ status }: { status: StatusFile | null }) {
           {isActive ? '.mosaic/status.json · live' : `Updated ${formatRelativeTime(status.updatedAt)}`}
         </span>
       </div>
-      {(status.phase || status.message) && (
-        <p className="agent-note">{status.phase || status.message}</p>
+      {status.phase && <p className="agent-note">{status.phase}</p>}
+      {status.message && status.message !== status.phase && (
+        <p className="agent-note">{status.message}</p>
       )}
       <div className="progress-label">
         <span className="truncate">
@@ -242,9 +244,11 @@ function TempCacheCard() {
 /* ---------- View ---------- */
 
 export function AgentActivityView() {
-  const { status, setShowCopyPrompt } = useMosaicStore((s) => ({
+  const pending = useMosaicStore((s) => selectPickCounts(s).needsReview);
+  const { status, setShowCopyPrompt, setActiveView } = useMosaicStore((s) => ({
     status: s.agentStatus,
     setShowCopyPrompt: s.setShowCopyPrompt,
+    setActiveView: s.setActiveView,
   }));
   return (
     <div className="page">
@@ -254,7 +258,11 @@ export function AgentActivityView() {
             <h1 className="page-title">Agent Activity</h1>
             <p className="page-subtitle">{status?.agentName || 'Waiting for your AI agent'}</p>
           </div>
-          {status && (
+          {pending > 0 ? (
+            <button type="button" className="btn btn-primary" onClick={() => setActiveView('ai-picks')}>
+              Review AI Picks ({pending})
+            </button>
+          ) : status && (
             <button type="button" className="btn" onClick={() => setShowCopyPrompt(true)}>
               Copy Prompt
             </button>

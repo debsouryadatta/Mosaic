@@ -7,8 +7,9 @@
 
 /* ---------- Titlebar ---------- */
 
+/* macOS only. Linux and Windows draw their own window frame. */
 .titlebar.titlebar-inset {
-  padding-left: 76px;
+  padding-left: var(--traffic-lights-width);
 }
 
 .menu-anchor {
@@ -626,7 +627,31 @@
   display: flex;
   flex: 1;
   flex-direction: column;
-  min-height: 0;
+  min-height: 152px;
+}
+
+.pick-detail > .video-stage {
+  min-height: 112px;
+}
+
+.pick-info .chip-row {
+  max-height: 64px;
+  overflow-y: auto;
+}
+
+.pick-info .chip-row .chip {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-height: 700px) {
+  .pick-detail .pick-info.pick-info-stacked {
+    gap: 8px;
+    padding: 8px 0;
+  }
+
+  .pick-info .pick-why {
+    max-height: 60px;
+  }
 }
 
 .pick-info.pick-info-stacked {

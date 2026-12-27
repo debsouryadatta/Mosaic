@@ -20,57 +20,83 @@ export interface PromptContext {
   /** Human description of the active filter, e.g. `iPhone 16 Pro videos from DCIM/102APPLE`. */
   filterScope?: string | null;
   approvedCount: number;
+  /** Lets the agent copy and render its own picks. Off when omitted: the agent stops for a review. */
+  autoApprove?: boolean;
 }
 
 /** Device names and paths are user-controlled: keep each one on a single line. */
 const inline = (value: string) => value.replace(/\s+/g, ' ').trim();
 
 const CURATION_BRIEFS: Record<Exclude<PromptPresetId, 'render_picks'>, string> = {
-  reel_30s: 'Make one 30s Reel, 9:16, with the hook in the first 3 seconds.',
-  short_60s: 'Make one 60s Short, 9:16, with two story turns and a clean loop.',
-  full_film: 'Make a 5 to 7 minute film, 16:9 4K, grouped by place with natural sound.',
+  reel_30s: 'Propose picks for one 30s Reel, 9:16, with the hook in the first 3 seconds.',
+  short_60s: 'Propose picks for one 60s Short, 9:16, with two story turns and a clean loop.',
+  full_film: 'Propose picks for a 5 to 7 minute film, 16:9 4K, grouped by place with natural sound.',
 };
 
 function sourcesLine(deviceNames: readonly string[]): string {
   const names = deviceNames.map(inline).filter(Boolean);
   return names.length > 0
-    ? `Connected devices: ${names.join(', ')}.`
+    ? `Connected devices include ${names.join(', ')}.`
     : 'No device is connected right now. Run a device check before you start.';
 }
 
-function renderLine(approvedCount: number): string {
+const TOOLS_LINE =
+  'Run media-bridge check-tools first and install anything this job needs with the commands it returns.';
+
+const READ_ONLY_LINE =
+  'Devices are strictly read-only: never write, rename, delete or render anything on them.';
+
+const REVIEW_LINE =
+  'Publish .mosaic/selection.json through media-bridge write-selection. Run media-bridge clean-temp --workspace . and stop for my review in AI Picks. Do not approve, copy originals or render yet.';
+
+const AUTO_APPROVE_LINES = [
+  'Auto-approval is on, so do not stop for a manual review. Confirm it with media-bridge settings --workspace . and follow the manual review steps in AGENTS.md if autoApprove is false.',
+  'Publish .mosaic/selection.json through media-bridge write-selection, which approves your picks and keeps the ones I removed out. Then run media-bridge pull-approved --workspace . and edit from the verified copies in .mosaic/selected_media/.',
+  'Verify the edit and save it in .mosaic/output/. Finish with media-bridge clean-temp --workspace . even on failure.',
+];
+
+function renderLine(approvedCount: number, autoApprove: boolean): string {
   if (approvedCount <= 0) {
     return 'No picks are approved in .mosaic/selection.json yet. Stop and ask me to approve some before you render.';
   }
-  const picks = approvedCount === 1 ? 'the 1 pick' : `the ${approvedCount} picks`;
-  return `Render ${picks} I approved in .mosaic/selection.json. Follow my notes and the storyboard order.`;
+  const picks = approvedCount === 1 ? '1 pick' : `${approvedCount} picks`;
+  const ready = autoApprove
+    ? `${picks} ${approvedCount === 1 ? 'is' : 'are'} approved.`
+    : `I selected ${picks}.`;
+  return `${ready} Re-read .mosaic/selection.json and render only approved and added_by_user items. Follow my notes, highlights and storyboard order. If none remain, stop.`;
 }
 
 /** Builds the plain-text prompt that the Copy Prompt sheet shows and copies. */
 export function buildAgentPrompt(preset: PromptPresetId, context: PromptContext): string {
-  const open = `Open ${inline(context.workspacePath)} and follow AGENTS.md.`;
+  const open = `Open ${inline(context.workspacePath)} and follow AGENTS.md and the media-curator skill.`;
+  const autoApprove = context.autoApprove ?? false;
   const scope = context.filterScope ? inline(context.filterScope) : '';
+  if (preset === 'render_picks' && context.approvedCount <= 0) {
+    return [open, renderLine(0, autoApprove)].join('\n\n');
+  }
 
   const paragraphs =
     preset === 'render_picks'
       ? [
           open,
-          renderLine(context.approvedCount),
-          `${sourcesLine(context.deviceNames)} Devices are read-only. Copy only the ranges you need into .mosaic/temp_cache.`,
-          'Save a new version to .mosaic/output, then clear .mosaic/temp_cache.',
+          renderLine(context.approvedCount, autoApprove),
+          TOOLS_LINE,
+          `${READ_ONLY_LINE} Run media-bridge pull-approved --workspace . and edit from verified copies in .mosaic/selected_media/. Use .mosaic/temp_cache/ for scratch files.`,
+          'Verify the edit and save a new version in .mosaic/output/. Finish with media-bridge clean-temp --workspace . even on failure.',
         ]
       : [
           open,
           CURATION_BRIEFS[preset],
-          `${sourcesLine(context.deviceNames)} Devices are read-only. Check every video end to end through media-bridge.`,
+          TOOLS_LINE,
+          `${sourcesLine(context.deviceNames)} ${READ_ONLY_LINE} Check every video in scope end to end through media-bridge. Report any gaps.`,
+          ...(scope ? [`Limit the review to ${scope}.`] : []),
           ...(context.approvedCount > 0
             ? [
-                `I have already approved ${context.approvedCount} ${context.approvedCount === 1 ? 'pick' : 'picks'} in .mosaic/selection.json. Keep my choices and notes.`,
+                `${context.approvedCount} ${context.approvedCount === 1 ? 'pick is' : 'picks are'} already approved in .mosaic/selection.json. Keep my choices and notes.`,
               ]
             : []),
-          'Save picks to .mosaic/selection.json, then stop for my review.',
+          ...(autoApprove ? AUTO_APPROVE_LINES : [REVIEW_LINE]),
         ];
 
-  if (scope) paragraphs.push(`Only use this footage: ${scope}.`);
   return paragraphs.join('\n\n');
 }

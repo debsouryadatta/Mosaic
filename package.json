@@ -7,8 +7,10 @@
     "dev": "vite",
     "build": "pnpm typecheck && vite build",
     "preview": "vite preview",
+    "test": "node --test scripts/tests/*.test.mjs",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.node.json",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "headless": "cargo run --manifest-path src-tauri/Cargo.toml --no-default-features --bin mosaic-headless --"
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.13.0",

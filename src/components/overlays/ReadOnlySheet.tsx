@@ -16,12 +16,12 @@ const GUARANTEES: readonly { Icon: LucideIcon; title: string; text: string }[] =
   {
     Icon: HardDrive,
     title: 'Drives open read-only',
-    text: 'Files under /Volumes are opened with read-only flags.',
+    text: 'External drives and cards (macOS /Volumes, Linux /media & /mnt, Windows removable drives) are opened with read-only flags.',
   },
   {
     Icon: Unplug,
-    title: 'Unplug anytime',
-    text: 'Nothing is ever pending on the device. An interrupted copy is discarded on this Mac.',
+    title: 'Disconnecting a device',
+    text: 'Wait for copies to finish and safely eject drives before unplugging. An interruption discards the unfinished copy on this computer.',
   },
 ];
 
@@ -69,7 +69,8 @@ function Sheet() {
           ))}
         </ul>
         <p className="group-row-detail">
-          Only picks you approve are copied to this Mac.{' '}
+          Mosaic keeps originals only after approval. Previews can use temporary space on this
+          computer.{' '}
           <button
             type="button"
             className="link"
