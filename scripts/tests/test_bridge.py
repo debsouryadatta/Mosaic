@@ -29,6 +29,9 @@ BRIDGE = SCRIPTS / "media-bridge"
 PYTHON = os.path.expanduser("~/.local/share/uv/tools/pymobiledevice3/bin/python")
 MOV, HEIC = "DCIM/100APPLE/IMG_0001.MOV", "DCIM/100APPLE/IMG_0001.HEIC"
 PORTRAIT, SHORT = "DCIM/101APPLE/IMG_0001.MOV", "DCIM/101APPLE/IMG_0003.MP4"
+AAE, SONG, MEMO = "DCIM/100APPLE/IMG_0001.AAE", "DCIM/102MIXED/song.mp3", "DCIM/102MIXED/Memos/memo.wav"
+PDF, README = "DCIM/102MIXED/notes.pdf", "DCIM/102MIXED/README"
+FILE_COUNT = 10
 READ_OPCODES = {"0x3", "0xa", "0xd", "0x14", "0x27"}  # READ_DIR, GET_FILE_INFO, FILE_OPEN, FILE_CLOSE, pread
 
 
@@ -38,6 +41,10 @@ def ffmpeg(*args):
 
 def tree_state(root):
     return {str(p): (p.stat().st_size, p.stat().st_mtime_ns) for p in sorted(Path(root).rglob("*"))}
+
+
+def folder_bytes(root, folder, junk=(".hidden.JPG", "IMG_0001.THM", ".DS_Store", "Thumbs.db")):
+    return sum(p.stat().st_size for p in (Path(root) / folder).rglob("*") if p.is_file() and p.name not in junk)
 
 
 def make_phone(root):
@@ -57,6 +64,14 @@ def make_phone(root):
     ffmpeg("-display_rotation", "90", "-i", root / "t.mov", "-c", "copy", b / "IMG_0001.MOV")
     (root / "t.mov").unlink()
     ffmpeg("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=0.5", b / "IMG_0003.MP4")
+    mixed = root / "DCIM/102MIXED"
+    (mixed / "Memos").mkdir(parents=True)
+    ffmpeg("-f", "lavfi", "-i", "sine=d=4", "-i", a / "small.png", "-map", "0", "-map", "1", "-c:v", "mjpeg", "-disposition:v", "attached_pic", mixed / "song.mp3")
+    ffmpeg("-f", "lavfi", "-i", "sine=d=2", mixed / "Memos/memo.wav")
+    (mixed / "notes.pdf").write_bytes(b"%PDF-1.7 test")
+    (mixed / "README").write_bytes(b"no extension")
+    for junk in (".DS_Store", "Thumbs.db"):
+        (mixed / junk).write_bytes(b"junk")
 
 
 class Server:
@@ -139,6 +154,26 @@ class ReadOnlyAudit(unittest.TestCase):
         self.assertNotRegex(source, r"requestOpenSession|requestDelete|requestDownload|requestUpload|requestEject|requestSync|requestSendPTP")
 
 
+class FileTypes(unittest.TestCase):
+    def test_all_three_type_tables_agree(self):
+        def table(path):
+            names = {"VIDEO_MIME": "video", "PHOTO_MIME": "photo", "AUDIO_MIME": "audio", "OTHER_MIME": "other"}
+            found = {}
+            for node in ast.parse(path.read_text()).body:
+                if isinstance(node, ast.Assign) and node.targets[0].id in names:
+                    kind = names[node.targets[0].id]
+                    found.update({ext: (kind, mime) for ext, mime in ast.literal_eval(node.value).items()})
+            return found
+
+        source = (SCRIPTS.parent / "src-tauri/src/devices/mod.rs").read_text().replace("SVG_MIME)", '"image/svg+xml")')
+        rust = {}
+        for extensions, kind, mime in re.findall(r'^ +("[a-z0-9" |]+") => \("(\w+)", "([^"]+)"\),$', source, re.M):
+            rust.update({ext: (kind, mime) for ext in re.findall(r"\w+", extensions)})
+        self.assertEqual(table(HELPER), rust)
+        self.assertEqual(table(BRIDGE), rust)
+        self.assertEqual({kind: sum(k == kind for k, _ in rust.values()) for kind in ("photo", "video", "audio")}, {"photo": 20, "video": 12, "audio": 15})
+
+
 class HelperServer(PhoneCase):
     @classmethod
     def setUpClass(cls):
@@ -164,15 +199,21 @@ class HelperServer(PhoneCase):
         devices = {d["id"]: d for d in self.server.json("/devices")}
         self.assertEqual({k: v["status"] for k, v in devices.items()}, {"iphone:GOOD": "ready", "iphone:LOCK": "locked", "iphone:TRUST": "locked"})
         self.assertIn("Trust This Computer", devices["iphone:TRUST"]["statusMessage"])
-        self.assertEqual(devices["iphone:GOOD"]["itemCount"], 5)
+        self.assertEqual(devices["iphone:GOOD"]["itemCount"], FILE_COUNT)
+        self.assertEqual(devices["iphone:GOOD"]["totalBytes"], folder_bytes(self.phone, "DCIM"))
         self.assertEqual(self.server.request("GET", "/devices/LOCK/folders")[0].status, 423)
         self.assertEqual(self.server.request("GET", "/devices/GONE/folders")[0].status, 404)
 
     def test_catalog(self):
         tree = self.server.json("/devices/iphone:GOOD/folders")
-        self.assertEqual([(c["path"], c["itemCount"]) for c in tree[0]["children"]], [("DCIM/100APPLE", 3), ("DCIM/101APPLE", 2)])
+        self.assertEqual([(c["path"], c["itemCount"]) for c in tree[0]["children"]], [("DCIM/100APPLE", 4), ("DCIM/101APPLE", 2), ("DCIM/102MIXED", 4)])
+        self.assertEqual((tree[0]["itemCount"], tree[0]["totalBytes"]), (FILE_COUNT, folder_bytes(self.phone, "DCIM")))
+        for node in tree[0]["children"]:
+            self.assertEqual(node["totalBytes"], folder_bytes(self.phone, node["path"]), node["path"])
+        memos = tree[0]["children"][2]["children"][0]
+        self.assertEqual((memos["path"], memos["itemCount"], memos["totalBytes"]), ("DCIM/102MIXED/Memos", 1, (self.phone / MEMO).stat().st_size))
         items = self.server.json("/devices/GOOD/media?folder=DCIM/100APPLE")
-        self.assertEqual({i["filename"] for i in items}, {"IMG_0001.MOV", "IMG_0001.HEIC", "small.png"})
+        self.assertEqual({i["filename"] for i in items}, {"IMG_0001.MOV", "IMG_0001.HEIC", "IMG_0001.AAE", "small.png"})
         item = next(i for i in items if i["relativePath"] == MOV)
         self.assertEqual(item["sizeBytes"], (self.phone / MOV).stat().st_size)
         written = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime((self.phone / MOV).stat().st_mtime))
@@ -180,6 +221,31 @@ class HelperServer(PhoneCase):
         url = urlsplit(item["streamUrl"])
         response, body = self.server.request("GET", f"{url.path}?{url.query}", token="unused")
         self.assertEqual((response.status, body), (200, (self.phone / MOV).read_bytes()))
+
+    def test_audio_and_other_files(self):
+        items = {i["relativePath"]: i for i in self.server.json("/devices/GOOD/media?folder=DCIM/102MIXED")}
+        expected = {
+            SONG: ("audio", "audio/mpeg"), MEMO: ("audio", "audio/wav"), PDF: ("other", "application/pdf"),
+            README: ("other", "application/octet-stream"),
+        }  # fmt: skip
+        self.assertEqual({path: (i["kind"], i["mimeType"]) for path, i in items.items()}, expected)
+        for path, (_, mime) in expected.items():
+            self.assertEqual(items[path]["thumbUrl"], "")
+            data = (self.phone / path).read_bytes()
+            response, body = self.server.request("GET", stream_path(path), {"Range": "bytes=2-7"})
+            self.assertEqual((response.status, body), (206, data[2:8]), path)
+            self.assertEqual((response.headers["Content-Type"], response.headers["Accept-Ranges"]), (mime, "bytes"))
+            self.assertEqual(response.headers["Content-Range"], f"bytes 2-7/{len(data)}")
+            # Closing the stream above may still be logged, so only count stats, opens and reads.
+            touched = lambda: sum(op[0] in ("0xa", "0xd", "0x27") for op in self.server.opcodes())
+            before = touched()
+            self.assertEqual(self.server.request("GET", f"/devices/GOOD/thumb?path={path}")[0].status, 404)
+            self.assertEqual(touched(), before, "a refused thumbnail never reaches the phone")
+        for path, seconds, codec in ((SONG, 4, "mp3"), (MEMO, 2, "pcm_s16le")):
+            info = self.server.json(f"/devices/GOOD/probe?path={path}")
+            self.assertAlmostEqual(info["durationSec"], seconds, delta=0.1)
+            self.assertEqual((info["codec"], "width" in info), (codec, False))
+        self.assertEqual(self.server.request("GET", f"/devices/GOOD/probe?path={PDF}")[0].status, 415)
 
     def test_ranges(self):
         data = (self.phone / PORTRAIT).read_bytes()
@@ -209,7 +275,7 @@ class HelperServer(PhoneCase):
         self.assertEqual((response.status, response.headers["Content-Range"], body), (206, f"bytes 0-1/{size}", b""))
 
     def test_paths_outside_dcim_are_refused(self):
-        for path in ("DCIM/../Photos/x.jpg", "/etc/passwd", "Photos/x.jpg", "DCIM/100APPLE/IMG_0001.AAE", ""):
+        for path in ("DCIM/../Photos/x.jpg", "/etc/passwd", "Photos/x.jpg", "DCIM/100APPLE/IMG_0001.THM", "DCIM/100APPLE/.hidden.JPG", "DCIM/102MIXED/Thumbs.db", ""):
             self.assertEqual(self.server.request("GET", stream_path(path))[0].status, 400, path)
         self.assertEqual(self.server.request("GET", stream_path("DCIM/none.mov"))[0].status, 404)
 
@@ -358,12 +424,20 @@ class BridgeCli(PhoneCase):
 
     def test_browse(self):
         self.assertIn(self.device, [d["id"] for d in self.run_cli("devices")])
-        self.assertEqual(self.run_cli("folders", "--device", self.device)[0]["name"], "DCIM")
+        root = self.run_cli("folders", "--device", self.device)[0]
+        self.assertEqual((root["name"], root["itemCount"], root["totalBytes"]), ("DCIM", FILE_COUNT, folder_bytes(self.phone, "DCIM")))
+        for kind, paths in {"audio": {SONG, MEMO}, "other": {PDF, README, AAE}}.items():
+            self.assertEqual({i["relativePath"] for i in self.run_cli("list", "--device", self.device, "--kind", kind)}, paths)
         videos = self.run_cli("list", "--device", self.device, "--folder", "DCIM/101APPLE", "--kind", "video")
         self.assertEqual(len(videos), 2)
         info = self.run_cli("metadata", "--device", self.device, "--path", PORTRAIT)
         self.assertEqual((info["height"], info["orientation"]), (3840, "vertical"))
         self.assertEqual(self.run_cli("metadata", "--device", self.device, "--path", HEIC)["width"], 4032)
+        song = self.run_cli("metadata", "--device", self.device, "--path", SONG)
+        self.assertEqual((song["kind"], song["codec"], round(song["durationSec"]), "width" in song), ("audio", "mp3", 4, False))
+        document = self.run_cli("metadata", "--device", self.device, "--path", PDF)
+        self.assertEqual((document["kind"], document["mimeType"], document["sizeBytes"]), ("other", "application/pdf", 13))
+        self.assertEqual(self.run_cli("metadata", "--device", self.device, "--path", "DCIM/102MIXED/Thumbs.db", code=1)["error"], "unsupported_type")
         self.assertIn(self.run_cli("list", "--device", "bogus", code=1)["error"], ("unknown_device", "disconnected"))
         self.assertEqual(self.run_cli("list", code=2)["error"], "usage")
 
@@ -392,6 +466,13 @@ class BridgeCli(PhoneCase):
         self.assertEqual([p.name for p in self.ws.iterdir()], [".mosaic"])
         self.assertEqual({p.name for p in self.data.iterdir()}, {"temp_cache", "status.json", "state.lock"})
         self.assertTrue(first["frames"][0]["file"].startswith(".mosaic/temp_cache/frames/IMG_0001/"))
+
+    def test_audio_files_have_audio_but_no_frames(self):
+        self.assertAlmostEqual(self.clip("extract-audio", SONG)["durationSec"], 4, delta=0.2)
+        entry = self.status()["coverage"][0]
+        self.assertEqual((entry["percentScanned"], entry["audioWav"], self.status()["skippedSegments"]), (100, True, 0))
+        for command, path in (("extract-frames", SONG), ("extract-frames", PDF), ("extract-audio", PDF), ("extract-audio", HEIC)):
+            self.assertEqual(self.clip(command, path, code=1)["error"], "unsupported_type")
 
     def test_same_name_clips_do_not_mix(self):
         dirs = [self.clip("extract-frames", path, "--fps", 1)["framesDir"] for path in (MOV, HEIC, PORTRAIT)]
@@ -439,6 +520,17 @@ class BridgeCli(PhoneCase):
         again = self.run_cli("pull-approved", "--workspace", self.ws)
         self.assertEqual((len(again["pulled"]), len(again["skipped"])), (0, 2))
         self.assertEqual(len(list((self.data / "selected_media").iterdir())), 2)
+
+    def test_pull_approved_audio_and_other(self):
+        paths = (SONG, PDF, README)
+        self.assertEqual(self.select(*paths)["byStatus"], {"ai_pick": 3})
+        selection = json.loads((self.data / "selection.json").read_text())
+        self.assertEqual([i["kind"] for i in selection["items"]], ["audio", "other", "other"])
+        self.decide(**{path.replace("/", "_").replace(".", "_"): "approved" for path in paths})
+        result = self.run_cli("pull-approved", "--workspace", self.ws)
+        self.assertEqual((len(result["pulled"]), result["failed"]), (3, []))
+        for path in paths:
+            self.assertEqual((self.data / "selected_media" / Path(path).name).read_bytes(), (self.phone / path).read_bytes())
 
     def test_clean_temp_and_storage(self):
         self.clip("extract-frames", MOV)
@@ -492,8 +584,12 @@ class BridgeCli(PhoneCase):
 
     def test_local_folder_device(self):
         device = f"local:{self.phone}"
-        self.assertEqual(len(self.run_cli("list", "--device", device)), 5)
-        self.assertEqual(self.run_cli("folders", "--device", device)[0]["name"], "DCIM")
+        self.assertEqual(len(self.run_cli("list", "--device", device)), FILE_COUNT)
+        root = self.run_cli("folders", "--device", device)[0]
+        self.assertEqual((root["name"], root["itemCount"], root["totalBytes"]), ("DCIM", FILE_COUNT, folder_bytes(self.phone, "DCIM")))
+        mixed = next(c for c in root["children"] if c["name"] == "102MIXED")
+        self.assertEqual((mixed["itemCount"], mixed["totalBytes"]), (4, folder_bytes(self.phone, "DCIM/102MIXED")))
+        self.assertEqual(self.run_cli("metadata", "--device", device, "--path", MEMO)["durationSec"], 2)
         self.assertEqual(self.run_cli("metadata", "--device", device, "--path", MOV)["durationSec"], 20)
 
     def test_android_over_adb(self):
@@ -503,7 +599,9 @@ class BridgeCli(PhoneCase):
         adb.chmod(adb.stat().st_mode | stat.S_IXUSR)
         env = {"PATH": f"{adb.parent}:{os.environ['PATH']}", "FAKE_DEVICES": "", "ADB_LOG": str(self.ws / "adb.log")}
         devices = {d["id"]: d for d in self.run_cli("devices", **env)}
-        self.assertEqual((devices["adb:PIXEL"]["status"], devices["adb:PIXEL"]["itemCount"]), ("ready", 5))
+        self.assertEqual((devices["adb:PIXEL"]["status"], devices["adb:PIXEL"]["itemCount"]), ("ready", FILE_COUNT))
+        self.assertEqual(devices["adb:PIXEL"]["totalBytes"], folder_bytes(self.phone, "DCIM"))
+        self.assertEqual(self.run_cli("metadata", "--device", "adb:PIXEL", "--path", MEMO, **env)["durationSec"], 2)
         self.assertEqual(devices["adb:SHY"]["status"], "locked")
         info = self.run_cli("metadata", "--device", "adb:PIXEL", "--path", PORTRAIT, **env)
         self.assertEqual((info["height"], info["fps"]), (3840, 60.0))

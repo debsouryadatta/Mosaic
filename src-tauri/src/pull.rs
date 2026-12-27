@@ -90,9 +90,11 @@ fn destination(folder: &Path, item: &SelectionItem, items: &[SelectionItem]) -> 
     if !taken && (own || folder.join(name).symlink_metadata().is_err()) {
         return folder.join(name);
     }
-    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
     let id = media_id(&item.device_id, &item.relative_path);
-    folder.join(format!("{stem}_{}.{ext}", &id[..8]))
+    folder.join(match name.rsplit_once('.') {
+        Some((stem, ext)) => format!("{stem}_{}.{ext}", &id[..8]),
+        None => format!("{name}_{}", &id[..8]),
+    })
 }
 
 /// The already pulled copy, if it is still there and still matches its checksum.

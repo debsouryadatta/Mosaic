@@ -10,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
 
 const CHUNK: usize = 256 * 1024;
+pub const SVG_MIME: &str = "image/svg+xml";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByteRange {
@@ -77,13 +78,17 @@ impl StreamRequest {
 
 /// Status and headers for a media response. `body` is dropped for `416`.
 pub fn media_response(range: ByteRange, total: u64, mime: &str, etag: &str, body: Body) -> Response<Body> {
-    let builder = Response::builder()
+    let mut builder = Response::builder()
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_TYPE, mime)
         .header(header::ETAG, etag)
         // Keeps WebKit from writing clips into its own disk cache.
         .header(header::CACHE_CONTROL, "private, no-store")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if mime == SVG_MIME {
+        // Opened as a page, an SVG could run scripts that read the token from its own URL.
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+    }
     let response = match range {
         ByteRange::Full => builder.header(header::CONTENT_LENGTH, total).body(body),
         ByteRange::Partial { start, end } => builder

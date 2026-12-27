@@ -86,7 +86,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
   "relativePath": "DCIM/102APPLE/IMG_4821.MOV",
   "folderPath": "DCIM/102APPLE",
   "filename": "IMG_4821.MOV",
-  "kind": "photo" | "video",
+  "kind": "photo" | "video" | "audio" | "other",
   "ext": "mov",
   "mimeType": "video/quicktime",
   "sizeBytes": 333447168,
@@ -104,15 +104,32 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 }
 ```
 
+`MediaKind = "photo" | "video" | "audio" | "other"`, decided by the lowercase extension:
+
+| Kind | Extensions | Metadata | `thumbUrl` |
+| --- | --- | --- | --- |
+| `photo` | jpg jpeg heic heif png webp gif bmp tif tiff dng cr2 cr3 nef arw orf rw2 raw avif svg | none in listings | set |
+| `video` | mov mp4 m4v mkv avi webm mts m2ts 3gp ts wmv flv | `ffprobe`: all fields | set |
+| `audio` | mp3 m4a wav aac flac ogg opus aiff aif alac wma caf amr mid midi | `ffprobe`: `durationSec` and `codec` only; cover art is not a video track | `""` |
+| `other` | every other regular file, with or without an extension | never probed | `""` |
+
+- The type table exists three times: `media_type` in `src-tauri/src/devices/mod.rs`, `scripts/iphone_afc_helper.py` and `scripts/media-bridge` (which must run without the others). `test_bridge.py` fails when they differ.
+- Never listed or served: anything hidden (`.DS_Store`, `._*`, `.Spotlight-V100`, `.Trashes`, `.fseventsd`, `.TemporaryItems`, ...), `Thumbs.db`, `desktop.ini`, custom Finder icons and `.THM` camera sidecars. Drives also skip `$RECYCLE.BIN`, `System Volume Information`, `Backups.backupdb` and `node_modules`.
+- "Every regular file" is within the folders Mosaic browses: all of a drive or local folder, `DCIM` on an iPhone, `DCIM` and `Movies` on Android.
+- Unknown types, HTML and XML included, are served as `application/octet-stream`, and SVG with `Content-Security-Policy: sandbox`, so a file from a device can never run scripts on the token-bearing origin.
+
 ### `FolderNode`
 ```json
 {
   "name": "102APPLE",
   "path": "DCIM/102APPLE",
   "itemCount": 1648,
+  "totalBytes": 21474836480,
   "children": []
 }
 ```
+
+`itemCount` and `totalBytes` cover the folder's own files and every nested folder. On an iPhone the exact sizes need one `stat` per file, so the first tree of a large library takes as long as its first listing; the results are cached for 2 minutes and shared with `/media`.
 
 ### Workspace `.mosaic/selection.json` (`SelectionFile`)
 ```json
@@ -128,7 +145,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
       "deviceId": "iphone:...",
       "relativePath": "DCIM/102APPLE/IMG_4821.MOV",
       "filename": "IMG_4821.MOV",
-      "kind": "video",
+      "kind": "photo" | "video" | "audio" | "other",
       "durationSec": 84.2,
       "sizeBytes": 333447168,
       "status": "ai_pick" | "approved" | "added_by_user" | "removed_by_user",
@@ -319,8 +336,8 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 - `GET /api/devices` → `Vec<DeviceInfo>`
 - `GET /api/devices/:device_id/media?folder=...` → `Vec<MediaItem>`
 - `GET /api/devices/:device_id/folders` → `Vec<FolderNode>`
-- `GET /media/:device_id/*path` → True byte-range stream (`200` / `206 Partial Content`, `Accept-Ranges: bytes`, `Content-Range`, `Content-Type`) directly from USB/iPhone AFC/ADB without copying!
-- `GET /thumb/:device_id/*path` → JPEG thumbnail backed by bounded LRU cache (`cache.rs`)
+- `GET /media/:device_id/*path` → True byte-range stream (`200` / `206 Partial Content`, `Accept-Ranges: bytes`, `Content-Range`, `Content-Type`) directly from USB/iPhone AFC/ADB without copying, for all four kinds of file!
+- `GET /thumb/:device_id/*path` → JPEG thumbnail backed by bounded LRU cache (`cache.rs`). `404` for `audio` and `other`, without starting ffmpeg
 - `GET /local/file?bucket=selected_media|output|temp_cache&path=...` → Safe sandboxed `206 Partial Content` local file stream from `<workspace>/.mosaic/<bucket>/`
 - `POST /api/pull-approved` → Pulls approved items from USB into `.mosaic/selected_media/`
 - `POST /api/clean-temp` → Wipes `.mosaic/temp_cache/` and updates `.mosaic/status.json` + emits `storage:updated`
@@ -333,5 +350,5 @@ Runs under `~/.local/share/uv/tools/pymobiledevice3/bin/python` (resolved dynami
   - `afc = AfcService(lockdown); await afc.connect()`
   - **STRICTLY READ-ONLY:** Uses ONLY `listdir`, `stat`, `fopen(path, "r")`, `pread(handle, size, offset)`, `fclose(handle)`. ZERO write/unlink/rename methods exist in the script!
 - Supports both:
-  1. **Persistent local HTTP daemon mode** (`--serve --port <p> --token <t>`) kept alive by Rust so `AfcService` sessions stay warm per UDID and serve `/devices`, `/folders`, `/media`, `/stream` (`206 Partial Content` via `pread`!), `/thumb` (FFmpeg/sips thumbnail from small prefix or EXIF), and `/pull` (streaming copy + SHA-256) with sub-50ms latency!
+  1. **Persistent local HTTP daemon mode** (`--serve --port <p> --token <t>`) kept alive by Rust so `AfcService` sessions stay warm per UDID and serve `/devices`, `/folders`, `/media`, `/stream` (`206 Partial Content` via `pread`!), `/thumb` (FFmpeg/sips thumbnail from small prefix or EXIF; `404` for `audio` and `other`), `/probe` (`ffprobe` over HTTP Range for video and audio; `415` for `other`), and `/pull` (streaming copy + SHA-256) with sub-50ms latency!
   2. **Standalone CLI subcommands** (`devices`, `folders`, `media`, `pull`) for direct CLI verification & `media-bridge` fallback!

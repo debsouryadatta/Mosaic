@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """media-bridge: JSON command line for AI agents working in a Mosaic workspace.
 
-Reads photos and videos from phones, cameras and drives READ-ONLY, and writes only inside
+Reads files from phones, cameras and drives READ-ONLY, and writes only inside
 <workspace>/.mosaic/: temp_cache/, selected_media/, selection.json and status.json. Every command prints
 one JSON document to stdout; failures print {"ok": false, "error", "message"} and exit non-zero.
 
@@ -38,19 +38,79 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 HELPER_PYTHON_FALLBACK = os.path.expanduser("~/.local/share/uv/tools/pymobiledevice3/bin/python")
 ADB_FALLBACK = os.path.expanduser("~/Library/Android/sdk/platform-tools/adb")
 
-VIDEO_MIME = {"mov": "video/quicktime", "mp4": "video/mp4", "m4v": "video/x-m4v"}
+# The same table as `media_type` in src-tauri/src/devices/mod.rs and in iphone_afc_helper.py.
+VIDEO_MIME = {
+    "mov": "video/quicktime",
+    "mp4": "video/mp4",
+    "m4v": "video/x-m4v",
+    "mkv": "video/x-matroska",
+    "avi": "video/x-msvideo",
+    "webm": "video/webm",
+    "mts": "video/mp2t",
+    "m2ts": "video/mp2t",
+    "ts": "video/mp2t",
+    "3gp": "video/3gpp",
+    "wmv": "video/x-ms-wmv",
+    "flv": "video/x-flv",
+}
 PHOTO_MIME = {
     "jpg": "image/jpeg",
     "jpeg": "image/jpeg",
     "heic": "image/heic",
+    "heif": "image/heif",
     "png": "image/png",
     "webp": "image/webp",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+    "tif": "image/tiff",
+    "tiff": "image/tiff",
     "dng": "image/x-adobe-dng",
+    "cr2": "image/x-canon-cr2",
+    "cr3": "image/x-canon-cr3",
+    "nef": "image/x-nikon-nef",
+    "arw": "image/x-sony-arw",
+    "orf": "image/x-olympus-orf",
+    "rw2": "image/x-panasonic-rw2",
+    "raw": "image/x-panasonic-raw",
+    "avif": "image/avif",
+    "svg": "image/svg+xml",
 }
-MEDIA_MIME = {**VIDEO_MIME, **PHOTO_MIME}
+AUDIO_MIME = {
+    "mp3": "audio/mpeg",
+    "m4a": "audio/mp4",
+    "wav": "audio/wav",
+    "aac": "audio/aac",
+    "flac": "audio/flac",
+    "ogg": "audio/ogg",
+    "opus": "audio/opus",
+    "aiff": "audio/aiff",
+    "aif": "audio/aiff",
+    "alac": "audio/alac",
+    "wma": "audio/x-ms-wma",
+    "caf": "audio/x-caf",
+    "amr": "audio/amr",
+    "mid": "audio/midi",
+    "midi": "audio/midi",
+}
+# Every other file is still listed, as DEFAULT_MIME. That deliberately covers HTML and XML: a browser
+# would run scripts in them.
+OTHER_MIME = {
+    "pdf": "application/pdf",
+    "txt": "text/plain",
+    "log": "text/plain",
+    "json": "application/json",
+    "zip": "application/zip",
+    "csv": "text/csv",
+    "md": "text/markdown",
+    "markdown": "text/markdown",
+}
+DEFAULT_MIME = "application/octet-stream"
+FILE_MIME = {**VIDEO_MIME, **PHOTO_MIME, **AUDIO_MIME, **OTHER_MIME}
 
 DATA_DIR = ".mosaic"  # Everything Mosaic keeps in a workspace lives in this one folder.
 AGENT_STATES = ("idle", "analyzing", "pulling", "rendering", "cleaning", "completed", "error")
+# Folders of system or tool files on a drive; the Mosaic app skips the same ones.
+SKIPPED_FOLDERS = ("$RECYCLE.BIN", "System Volume Information", "Backups.backupdb", "node_modules")
 USER_STATUSES = ("approved", "added_by_user", "removed_by_user")  # Only the user, in Mosaic, sets these.
 PULLABLE = ("approved", "added_by_user")
 
@@ -87,6 +147,20 @@ def extension(path):
     return os.path.splitext(path)[1].lstrip(".").lower()
 
 
+def kind_of(path):
+    ext = extension(path)
+    return "photo" if ext in PHOTO_MIME else "video" if ext in VIDEO_MIME else "audio" if ext in AUDIO_MIME else "other"
+
+
+def is_junk(name):
+    """Hidden files and what operating systems and cameras leave behind. Same rule as iphone_afc_helper.py."""
+    return name.startswith(".") or name.lower() in ("thumbs.db", "desktop.ini", "icon\r") or extension(name) == "thm"
+
+
+def is_system_path(path):
+    return is_junk(os.path.basename(path)) or any(part.startswith(".") for part in path.split("/"))
+
+
 def media_id(device_id, path):
     """Same formula as iphone_afc_helper.py."""
     return hashlib.sha256(f"{device_id}\n{path}".encode()).hexdigest()[:24]
@@ -107,9 +181,9 @@ def media_item(device_id, path, size, created, modified):
         "relativePath": path,
         "folderPath": os.path.dirname(path),
         "filename": os.path.basename(path),
-        "kind": "video" if ext in VIDEO_MIME else "photo",
+        "kind": kind_of(path),
         "ext": ext,
-        "mimeType": MEDIA_MIME[ext],
+        "mimeType": FILE_MIME.get(ext, DEFAULT_MIME),
         "sizeBytes": size,
         "createdAt": iso_from_timestamp(created),
         "modifiedAt": iso_from_timestamp(modified),
@@ -117,19 +191,21 @@ def media_item(device_id, path, size, created, modified):
 
 
 def folder_tree(items, root_name):
-    """Build FolderNodes from a flat item list. Counts include subfolders."""
-    root = {"name": root_name, "path": "", "itemCount": 0, "children": []}
+    """Build FolderNodes from a flat item list. Counts and sizes include subfolders."""
+    root = {"name": root_name, "path": "", "itemCount": 0, "totalBytes": 0, "children": []}
     index = {"": root}
     for item in items:
         path, node = "", root
         node["itemCount"] += 1
+        node["totalBytes"] += item["sizeBytes"]
         for part in filter(None, item["folderPath"].split("/")):
             path = f"{path}/{part}".lstrip("/")
             if path not in index:
-                index[path] = {"name": part, "path": path, "itemCount": 0, "children": []}
+                index[path] = {"name": part, "path": path, "itemCount": 0, "totalBytes": 0, "children": []}
                 node["children"].append(index[path])
             node = index[path]
             node["itemCount"] += 1
+            node["totalBytes"] += item["sizeBytes"]
     return root["children"] if root["children"] else [root]
 
 
@@ -334,10 +410,10 @@ class LocalFolders:
         start = root / clean_relative_path(folder) if folder else root
         items = []
         for directory, names, files in os.walk(start):
-            names[:] = sorted(name for name in names if not name.startswith("."))
+            names[:] = sorted(name for name in names if not name.startswith(".") and name not in SKIPPED_FOLDERS)
             for name in files:
                 full = os.path.join(directory, name)
-                if name.startswith(".") or extension(name) not in MEDIA_MIME or os.path.islink(full):
+                if is_junk(name) or os.path.islink(full) or not os.path.isfile(full):
                     continue
                 try:
                     stat = os.stat(full)
@@ -418,7 +494,7 @@ class AndroidPhones:
         for line in listing.splitlines():
             size, _, rest = line.partition("|")
             modified, _, full = rest.partition("|")
-            if size.isdigit() and modified.isdigit() and extension(full) in MEDIA_MIME:
+            if size.isdigit() and modified.isdigit() and not is_junk(os.path.basename(full)):
                 path = full[len(self.ROOT) + 1 :]
                 items.append(media_item(device_id, path, int(size), int(modified), int(modified)))
         return sorted(items, key=lambda item: (item["createdAt"], item["relativePath"]), reverse=True)
@@ -482,7 +558,7 @@ class AdbRangeProxy:
                     return self._fail(416)
                 self.send_response(status)
                 self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Content-Type", MEDIA_MIME.get(extension(path), "application/octet-stream"))
+                self.send_header("Content-Type", FILE_MIME.get(extension(path), DEFAULT_MIME))
                 self.send_header("Content-Length", str(end - start + 1))
                 if status == 206:
                     self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
@@ -796,7 +872,8 @@ def orientation_of(width, height):
     return "square" if width == height else "horizontal" if width > height else "vertical"
 
 
-def probe_video(source):
+def probe_clip(source):
+    """Metadata for a video or audio file. Without a video track there are no dimensions."""
     result = run_tool(
         find_tool("ffprobe"), "-v", "error", *http_input_options(source), "-print_format", "json", "-show_format",
         "-show_streams", source, timeout=90,
@@ -805,9 +882,19 @@ def probe_video(source):
         raise BridgeError("unreadable_media", f"ffprobe could not read the clip: {tool_error(result)}")
     raw = json.loads(result.stdout)
     streams = raw.get("streams", [])
-    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    # Cover art in a song is stored as a one-frame video stream.
+    video = next(
+        (s for s in streams if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")), None
+    )
     if video is None:
-        raise BridgeError("unreadable_media", "The file has no video track.")
+        if audio is None:
+            raise BridgeError("unreadable_media", "The file has no video or audio track.")
+        return {
+            "durationSec": round(float(raw.get("format", {}).get("duration") or audio.get("duration") or 0), 3),
+            "codec": audio.get("codec_name", ""),
+            "hasAudio": True,
+        }
     width, height = int(video.get("width", 0)), int(video.get("height", 0))
     rotation = next((int(d["rotation"]) for d in video.get("side_data_list", []) if "rotation" in d), 0)
     if abs(rotation) % 180 == 90:  # Phones store portrait clips as rotated landscape.
@@ -822,7 +909,7 @@ def probe_video(source):
         "codec": video.get("codec_name", ""),
         "orientation": orientation_of(width, height),
         "is4k": max(width, height) >= 3840,
-        "hasAudio": any(s.get("codec_type") == "audio" for s in streams),
+        "hasAudio": audio is not None,
     }
 
 
@@ -859,8 +946,8 @@ def probe_photo(source, ext):
 
 def media_path(args):
     path = clean_relative_path(args.path)
-    if extension(path) not in MEDIA_MIME:
-        raise BridgeError("unsupported_type", f"{path} is not a supported photo or video.")
+    if is_system_path(path):
+        raise BridgeError("unsupported_type", f"{path} is a system file.")
     return path
 
 
@@ -890,19 +977,26 @@ def cmd_metadata(args):
     item = next((i for i in source.media(args.device, os.path.dirname(path) or None) if i["relativePath"] == path), None)
     if item is None:
         raise BridgeError("not_found", f"{path} is not on {args.device}.")
+    if item["kind"] == "other":
+        return item  # Nothing to probe in a document or archive.
     location = source.locate(args.device, path)
-    details = probe_video(location) if extension(path) in VIDEO_MIME else probe_photo(location, extension(path))
+    details = probe_photo(location, extension(path)) if item["kind"] == "photo" else probe_clip(location)
     return {**item, **details}
 
 
 def cmd_extract_frames(args):
     workspace, path = Workspace(guess_workspace(args)), media_path(args)
+    if kind_of(path) not in ("photo", "video"):
+        raise BridgeError("unsupported_type", "Only photos and videos have frames.")
     location = connect(args).locate(args.device, path)
     if extension(path) in PHOTO_MIME:
         return extract_photo(workspace, args, path, location)
     if not 0 < args.fps <= 60:
         raise BridgeError("invalid_fps", "--fps must be between 0 and 60.")
-    duration = probe_video(location)["durationSec"]
+    details = probe_clip(location)
+    if "width" not in details:
+        raise BridgeError("unreadable_media", "The file has no video track.")
+    duration = details["durationSec"]
     start, end = max(args.start, 0.0), min(args.end if args.end is not None else duration, duration)
     if start >= end:
         raise BridgeError("invalid_range", f"--start must be before --end, within the clip's {duration}s.")
@@ -996,10 +1090,10 @@ def extract_photo(workspace, args, path, location):
 
 def cmd_extract_audio(args):
     workspace, path = Workspace(guess_workspace(args)), media_path(args)
-    if extension(path) not in VIDEO_MIME:
-        raise BridgeError("unsupported_type", "Photos have no audio.")
+    if kind_of(path) not in ("video", "audio"):
+        raise BridgeError("unsupported_type", "Only videos and audio files have audio.")
     location = connect(args).locate(args.device, path)
-    details = probe_video(location)
+    details = probe_clip(location)
     if not details["hasAudio"]:
         return {"ok": True, "hasAudio": False, "message": "This clip has no audio track.", "path": None}
     stem = os.path.splitext(os.path.basename(path))[0]
@@ -1024,6 +1118,8 @@ def cmd_extract_audio(args):
     def change(status):
         entry = coverage_entry(status, args.device, path, details["durationSec"])
         entry["audioWav"] = True
+        if kind_of(path) == "audio":  # There are no frames to scan, so the whole track is the coverage.
+            entry.update(percentScanned=100, scannedRanges=[[0, details["durationSec"]]])
         status["currentClip"] = entry["filename"]
 
     workspace.update_status(change, f"extract-audio {os.path.basename(path)}")
@@ -1063,9 +1159,8 @@ def validate_item(raw, position, warnings):
     if not isinstance(raw, dict):
         raise BridgeError("invalid_selection", f"{where} must be an object.")
     path = clean_relative_path(need("relativePath", str))
-    ext = extension(path)
-    if ext not in MEDIA_MIME:
-        raise BridgeError("invalid_selection", f"{where}.relativePath is not a supported photo or video.")
+    if is_system_path(path):
+        raise BridgeError("invalid_selection", f"{where}.relativePath is a system file.")
     # `list` calls it `id`; accept either so items can be pasted straight across.
     raw = {**raw, "mediaId": raw.get("mediaId") or raw.get("id")}
     item = {
@@ -1073,7 +1168,7 @@ def validate_item(raw, position, warnings):
         "deviceId": need("deviceId", str),
         "relativePath": path,
         "filename": os.path.basename(path),
-        "kind": "video" if ext in VIDEO_MIME else "photo",
+        "kind": kind_of(path),
         "sizeBytes": need("sizeBytes", int),
         "status": "ai_pick",
         "role": need("role", str),
@@ -1081,7 +1176,8 @@ def validate_item(raw, position, warnings):
         "order": raw["order"] if isinstance(raw.get("order"), int) else position + 1,
         "highlights": [],
     }
-    if item["kind"] == "video":
+    # Some audio, such as MIDI, has no readable duration.
+    if item["kind"] == "video" or (item["kind"] == "audio" and raw.get("durationSec") is not None):
         item["durationSec"] = need("durationSec", (int, float))
     if raw.get("status") not in (None, "ai_pick"):
         warnings.append(f"{item['filename']}: status {raw['status']!r} ignored; only the user can set it, in Mosaic.")
@@ -1314,11 +1410,11 @@ def build_parser():
         return command
 
     add("devices", cmd_devices, "List connected phones, cameras and drives")
-    add("folders", cmd_folders, "Show a device's folder tree").add_argument("--device", required=True)
-    listing = add("list", cmd_list, "List photos and videos, newest first")
+    add("folders", cmd_folders, "Show a device's folder tree with file counts and sizes").add_argument("--device", required=True)
+    listing = add("list", cmd_list, "List files, newest first")
     listing.add_argument("--device", required=True)
     listing.add_argument("--folder")
-    listing.add_argument("--kind", choices=("photo", "video"))
+    listing.add_argument("--kind", choices=("photo", "video", "audio", "other"))
     listing.add_argument("--limit", type=int, default=0, help="maximum items (0 = all)")
     listing.add_argument("--offset", type=int, default=0)
     add("metadata", cmd_metadata, "Duration, size, fps and codec, without copying the file", clip=True)

@@ -47,26 +47,27 @@ impl ProbeInfo {
     }
 }
 
-/// Probes a path or loopback URL. Dimensions are as displayed, after rotation.
+/// Probes a path or loopback URL. Dimensions are as displayed, after rotation. Audio files only
+/// report a duration and codec.
 pub async fn ffprobe(input: &str) -> Option<ProbeInfo> {
-    let args = [
-        "-v",
-        "error",
-        "-print_format",
-        "json",
-        "-show_format",
-        "-show_streams",
-        "-select_streams",
-        "v:0",
-        input,
-    ];
+    let args = ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", input];
     let json = tools::stdout("ffprobe", &args, Duration::from_secs(30)).await?;
     summarize(&serde_json::from_str(&json).ok()?)
 }
 
 fn summarize(raw: &Value) -> Option<ProbeInfo> {
-    let video = raw["streams"].as_array()?.first()?;
+    let streams = raw["streams"].as_array()?;
     let number = |v: &Value| v.as_str().and_then(|s| s.parse::<f64>().ok()).filter(|n| *n > 0.0);
+    // Cover art in a song is stored as a one-frame video stream.
+    let is_video = |s: &&Value| s["codec_type"] == "video" && s["disposition"]["attached_pic"] != 1;
+    let Some(video) = streams.iter().find(is_video) else {
+        let audio = streams.iter().find(|s| s["codec_type"] == "audio")?;
+        return Some(ProbeInfo {
+            duration_sec: number(&raw["format"]["duration"]).or_else(|| number(&audio["duration"])),
+            codec: audio["codec_name"].as_str().map(str::to_string),
+            ..Default::default()
+        });
+    };
     let rotation = video["side_data_list"]
         .as_array()
         .into_iter()
@@ -179,8 +180,8 @@ mod tests {
     fn rotated_clips_report_display_dimensions() {
         let info = summarize(&json!({
             "format": { "duration": "84.2" },
-            "streams": [{
-                "codec_name": "hevc", "width": 3840, "height": 2160, "avg_frame_rate": "60000/1001",
+            "streams": [{ "codec_type": "audio", "codec_name": "aac" }, {
+                "codec_type": "video", "codec_name": "hevc", "width": 3840, "height": 2160, "avg_frame_rate": "60000/1001",
                 "side_data_list": [{ "rotation": -90 }]
             }]
         }))
@@ -190,7 +191,18 @@ mod tests {
     }
 
     #[test]
-    fn audio_only_files_have_no_video_info() {
+    fn audio_files_report_duration_and_codec_only() {
+        let info = summarize(&json!({
+            "format": { "duration": "12.5" },
+            "streams": [
+                { "codec_type": "video", "codec_name": "mjpeg", "width": 600, "height": 600,
+                  "disposition": { "attached_pic": 1 } },
+                { "codec_type": "audio", "codec_name": "mp3" }
+            ]
+        }));
+        let expected =
+            ProbeInfo { duration_sec: Some(12.5), codec: Some("mp3".into()), ..Default::default() };
+        assert_eq!(info, Some(expected), "cover art is not a video track");
         assert_eq!(summarize(&json!({ "streams": [] })), None);
     }
 

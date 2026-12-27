@@ -23,7 +23,7 @@ use crate::cache::ThumbCache;
 use crate::models::{system_time_iso, DeviceInfo, FolderNode, MediaItem};
 use crate::preview::PreviewBuffer;
 use crate::probe::{ffprobe, ProbeInfo, ProbeJob, Prober, MAX_BATCH};
-use crate::range::StreamRequest;
+use crate::range::{StreamRequest, SVG_MIME};
 use crate::thumbs::Thumbnailer;
 use crate::urls::Urls;
 
@@ -74,19 +74,73 @@ impl From<std::io::Error> for DeviceError {
 pub type DeviceResult<T> = Result<T, DeviceError>;
 pub type Reader = Pin<Box<dyn AsyncRead + Send>>;
 
-/// `(kind, mime type)` for the formats Mosaic catalogs.
-pub fn media_type(ext: &str) -> Option<(&'static str, &'static str)> {
-    Some(match ext {
+/// `(kind, mime type)` for a lowercase extension. `scripts/iphone_afc_helper.py` and
+/// `media-bridge` carry the same table; `scripts/tests/test_bridge.py` compares all three.
+pub fn media_type(ext: &str) -> (&'static str, &'static str) {
+    match ext {
         "jpg" | "jpeg" => ("photo", "image/jpeg"),
         "heic" => ("photo", "image/heic"),
+        "heif" => ("photo", "image/heif"),
         "png" => ("photo", "image/png"),
         "webp" => ("photo", "image/webp"),
+        "gif" => ("photo", "image/gif"),
+        "bmp" => ("photo", "image/bmp"),
+        "tif" | "tiff" => ("photo", "image/tiff"),
         "dng" => ("photo", "image/x-adobe-dng"),
+        "cr2" => ("photo", "image/x-canon-cr2"),
+        "cr3" => ("photo", "image/x-canon-cr3"),
+        "nef" => ("photo", "image/x-nikon-nef"),
+        "arw" => ("photo", "image/x-sony-arw"),
+        "orf" => ("photo", "image/x-olympus-orf"),
+        "rw2" => ("photo", "image/x-panasonic-rw2"),
+        "raw" => ("photo", "image/x-panasonic-raw"),
+        "avif" => ("photo", "image/avif"),
+        "svg" => ("photo", SVG_MIME),
         "mov" => ("video", "video/quicktime"),
         "mp4" => ("video", "video/mp4"),
         "m4v" => ("video", "video/x-m4v"),
-        _ => return None,
-    })
+        "mkv" => ("video", "video/x-matroska"),
+        "avi" => ("video", "video/x-msvideo"),
+        "webm" => ("video", "video/webm"),
+        "mts" | "m2ts" | "ts" => ("video", "video/mp2t"),
+        "3gp" => ("video", "video/3gpp"),
+        "wmv" => ("video", "video/x-ms-wmv"),
+        "flv" => ("video", "video/x-flv"),
+        "mp3" => ("audio", "audio/mpeg"),
+        "m4a" => ("audio", "audio/mp4"),
+        "wav" => ("audio", "audio/wav"),
+        "aac" => ("audio", "audio/aac"),
+        "flac" => ("audio", "audio/flac"),
+        "ogg" => ("audio", "audio/ogg"),
+        "opus" => ("audio", "audio/opus"),
+        "aiff" | "aif" => ("audio", "audio/aiff"),
+        "alac" => ("audio", "audio/alac"),
+        "wma" => ("audio", "audio/x-ms-wma"),
+        "caf" => ("audio", "audio/x-caf"),
+        "amr" => ("audio", "audio/amr"),
+        "mid" | "midi" => ("audio", "audio/midi"),
+        "pdf" => ("other", "application/pdf"),
+        "txt" | "log" => ("other", "text/plain"),
+        "json" => ("other", "application/json"),
+        "zip" => ("other", "application/zip"),
+        "csv" => ("other", "text/csv"),
+        "md" | "markdown" => ("other", "text/markdown"),
+        // Deliberately covers HTML and XML: a browser would run scripts in them.
+        _ => ("other", "application/octet-stream"),
+    }
+}
+
+/// Only pictures can be drawn; asking for any other thumbnail would waste an ffmpeg run.
+fn has_thumbnail(kind: &str) -> bool {
+    matches!(kind, "photo" | "video")
+}
+
+/// Files the OS or a camera leaves behind: hidden files (`.DS_Store`, `._IMG_1.MOV`), Windows
+/// folder settings, custom Finder icons and camera thumbnail sidecars.
+pub fn is_junk(filename: &str) -> bool {
+    filename.starts_with('.')
+        || ["thumbs.db", "desktop.ini", "icon\r"].iter().any(|junk| filename.eq_ignore_ascii_case(junk))
+        || extension(filename) == "thm"
 }
 
 pub fn extension(path: &str) -> String {
@@ -111,10 +165,13 @@ pub fn check_relative(path: &str) -> DeviceResult<&Path> {
     Ok(candidate)
 }
 
-/// Like [`check_relative`], and the file must be a photo or video.
+/// Like [`check_relative`], and the file must be one a listing would show.
 pub fn check_media_path(path: &str) -> DeviceResult<(&'static str, &'static str)> {
     check_relative(path)?;
-    media_type(&extension(path)).ok_or_else(|| DeviceError::new(400, "Not a supported photo or video."))
+    if is_junk(path.rsplit('/').next().unwrap_or_default()) {
+        return Err(DeviceError::new(400, "System files are not available."));
+    }
+    Ok(media_type(&extension(path)))
 }
 
 /// A catalogued file, before URLs and clip metadata are attached.
@@ -135,10 +192,10 @@ impl RawFile {
         self.relative_path.rsplit_once('/').map_or("", |(folder, _)| folder)
     }
 
-    fn into_item(self, device_id: &str) -> Option<MediaItem> {
+    fn into_item(self, device_id: &str) -> MediaItem {
         let ext = extension(&self.relative_path);
-        let (kind, mime) = media_type(&ext)?;
-        Some(MediaItem {
+        let (kind, mime) = media_type(&ext);
+        MediaItem {
             id: media_id(device_id, &self.relative_path),
             device_id: device_id.to_string(),
             folder_path: self.folder().to_string(),
@@ -159,7 +216,7 @@ impl RawFile {
             thumb_url: String::new(),
             stream_url: String::new(),
             relative_path: self.relative_path,
-        })
+        }
     }
 }
 
@@ -172,11 +229,13 @@ pub fn in_folder(relative_path: &str, folder: &str) -> bool {
     folder.is_empty() || relative_path.strip_prefix(folder).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Builds the folder tree below a root node. Counts include nested folders.
-pub fn folder_tree<'a>(root_name: &str, paths: impl Iterator<Item = &'a str>) -> FolderNode {
+/// Builds the folder tree below a root node from `(path, size)` pairs. Counts and sizes include
+/// nested folders.
+pub fn folder_tree<'a>(root_name: &str, files: impl Iterator<Item = (&'a str, u64)>) -> FolderNode {
     #[derive(Default)]
     struct Folder {
         count: u64,
+        bytes: u64,
         children: BTreeMap<String, Folder>,
     }
     fn into_node(name: String, path: String, folder: Folder) -> FolderNode {
@@ -188,11 +247,12 @@ pub fn folder_tree<'a>(root_name: &str, paths: impl Iterator<Item = &'a str>) ->
                 into_node(name, path, child)
             })
             .collect();
-        FolderNode { name, path, item_count: folder.count, children }
+        FolderNode { name, path, item_count: folder.count, total_bytes: folder.bytes, children }
     }
     let mut root = Folder::default();
-    for path in paths {
+    for (path, size) in files {
         root.count += 1;
+        root.bytes += size;
         let mut folder = &mut root;
         let mut parts = path.split('/').peekable();
         while let Some(part) = parts.next() {
@@ -201,6 +261,7 @@ pub fn folder_tree<'a>(root_name: &str, paths: impl Iterator<Item = &'a str>) ->
             }
             folder = folder.children.entry(part.to_string()).or_default();
             folder.count += 1;
+            folder.bytes += size;
         }
     }
     into_node(root_name.to_string(), String::new(), root)
@@ -263,14 +324,18 @@ impl DeviceManager {
             let mut items: Vec<_> = files
                 .iter()
                 .filter(|file| in_folder(&file.relative_path, folder))
-                .filter_map(|file| file.clone().into_item(device_id))
+                .map(|file| file.clone().into_item(device_id))
                 .collect();
             items.sort_by(|a, b| (&b.created_at, &b.relative_path).cmp(&(&a.created_at, &a.relative_path)));
             items
         };
         for item in &mut items {
             item.stream_url = self.urls.stream(device_id, &item.relative_path);
-            item.thumb_url = self.urls.thumb(device_id, &item.relative_path);
+            item.thumb_url = if has_thumbnail(&item.kind) {
+                self.urls.thumb(device_id, &item.relative_path)
+            } else {
+                String::new()
+            };
         }
         self.attach_metadata(device_id, &mut items).await;
         Ok(items)
@@ -283,7 +348,7 @@ impl DeviceManager {
         };
         let jobs = items
             .iter()
-            .filter(|item| item.kind == "video" && item.duration_sec.is_none())
+            .filter(|item| matches!(item.kind.as_str(), "video" | "audio") && item.duration_sec.is_none())
             .filter(|item| self.prober.cached(&key(item)).is_none())
             .take(MAX_BATCH)
             .filter_map(|item| Some((key(item), self.probe_job(device_id, item)?)))
@@ -336,8 +401,8 @@ impl DeviceManager {
             self.volumes.files(device_id).await?
         };
         let name = self.list().await.into_iter().find(|d| d.id == device_id).map(|d| d.name);
-        let paths = files.iter().map(|file| file.relative_path.as_str());
-        Ok(vec![folder_tree(name.as_deref().unwrap_or("All files"), paths)])
+        let files = files.iter().map(|file| (file.relative_path.as_str(), file.size));
+        Ok(vec![folder_tree(name.as_deref().unwrap_or("All files"), files)])
     }
 
     pub async fn stream(
@@ -409,6 +474,9 @@ impl DeviceManager {
 
     pub async fn thumb(&self, device_id: &str, relative_path: &str) -> DeviceResult<Vec<u8>> {
         let (kind, _) = check_media_path(relative_path)?;
+        if !has_thumbnail(kind) {
+            return Err(DeviceError::new(404, "This kind of file has no thumbnail."));
+        }
         let id = media_id(device_id, relative_path);
         let version = self.version(device_id, relative_path).await;
         let slot = usize::from_str_radix(&id[..4], 16).unwrap_or(0) % self.thumb_locks.len();
@@ -515,7 +583,32 @@ mod tests {
             assert!(check_relative(bad).is_err(), "{bad:?}");
         }
         assert!(check_media_path("DCIM/100APPLE/IMG 1.MOV").is_ok());
-        assert!(check_media_path("notes.txt").is_err());
+        assert_eq!(check_media_path("a/README").unwrap(), ("other", "application/octet-stream"));
+        for junk in ["a/.DS_Store", "a/._x.mp3", "a/Thumbs.db", "a/DESKTOP.INI", "a/IMG_1.THM", "a/Icon\r"] {
+            assert_eq!(check_media_path(junk).unwrap_err().status, 400, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn classifies_every_kind_of_file() {
+        let kinds = [
+            (
+                "photo",
+                "jpg jpeg heic heif png webp gif bmp tif tiff dng cr2 cr3 nef arw orf rw2 raw avif svg",
+                "image/",
+            ),
+            ("video", "mov mp4 m4v mkv avi webm mts m2ts 3gp ts wmv flv", "video/"),
+            ("audio", "mp3 m4a wav aac flac ogg opus aiff aif alac wma caf amr mid midi", "audio/"),
+            ("other", "pdf txt json zip csv md html xml aae docx", ""),
+        ];
+        for (kind, extensions, prefix) in kinds {
+            for ext in extensions.split(' ') {
+                let (found, mime) = media_type(ext);
+                assert!(found == kind && mime.starts_with(prefix), "{ext}: {found} {mime}");
+            }
+        }
+        assert_eq!(media_type("html").1, "application/octet-stream", "never rendered as a page");
+        assert_eq!(check_media_path("Music/SONG.MP3").unwrap(), ("audio", "audio/mpeg"));
     }
 
     #[test]
@@ -525,14 +618,18 @@ mod tests {
     }
 
     #[test]
-    fn folder_tree_counts_include_children() {
-        let tree = folder_tree("Drive", ["a/1.mov", "a/b/2.mov", "3.mov"].into_iter());
-        assert_eq!((tree.path.as_str(), tree.item_count), ("", 3));
-        assert_eq!((tree.children[0].path.as_str(), tree.children[0].item_count), ("a", 2));
-        assert_eq!(
-            (tree.children[0].children[0].path.as_str(), tree.children[0].children[0].item_count),
-            ("a/b", 1)
-        );
+    fn folder_tree_counts_and_sizes_include_children() {
+        let files = [("a/1.mov", 1), ("a/b/2.mp3", 20), ("a/b/c/3.pdf", 300), ("4.mov", 4000)];
+        let tree = folder_tree("Drive", files.into_iter());
+        let totals = |node: &FolderNode| (node.path.clone(), node.item_count, node.total_bytes);
+        assert_eq!(totals(&tree), ("".into(), 4, 4321));
+        let a = &tree.children[0];
+        assert_eq!(totals(a), ("a".into(), 3, 321));
+        assert_eq!(totals(&a.children[0]), ("a/b".into(), 2, 320));
+        assert_eq!(totals(&a.children[0].children[0]), ("a/b/c".into(), 1, 300));
+        assert_eq!(serde_json::to_value(&tree).unwrap()["totalBytes"], 4321);
+        let old: FolderNode = serde_json::from_str(r#"{"name":"a","path":"a"}"#).unwrap();
+        assert_eq!(old.total_bytes, 0);
         assert!(in_folder("a/b/2.mov", "a") && !in_folder("ab/2.mov", "a"));
     }
 }

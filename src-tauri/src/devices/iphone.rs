@@ -176,6 +176,7 @@ impl IphoneLayer {
             header::ETAG,
             header::CACHE_CONTROL,
             header::X_CONTENT_TYPE_OPTIONS,
+            header::CONTENT_SECURITY_POLICY,
         ] {
             if let Some(value) = response.headers().get(&name) {
                 builder = builder.header(name, value);

@@ -95,16 +95,74 @@ from starlette.routing import Route
 log = logging.getLogger("mosaic.afc")
 T = TypeVar("T")
 
-VIDEO_MIME = {"mov": "video/quicktime", "mp4": "video/mp4", "m4v": "video/x-m4v"}
+# The same table as `media_type` in src-tauri/src/devices/mod.rs and in media-bridge.
+VIDEO_MIME = {
+    "mov": "video/quicktime",
+    "mp4": "video/mp4",
+    "m4v": "video/x-m4v",
+    "mkv": "video/x-matroska",
+    "avi": "video/x-msvideo",
+    "webm": "video/webm",
+    "mts": "video/mp2t",
+    "m2ts": "video/mp2t",
+    "ts": "video/mp2t",
+    "3gp": "video/3gpp",
+    "wmv": "video/x-ms-wmv",
+    "flv": "video/x-flv",
+}
 PHOTO_MIME = {
     "jpg": "image/jpeg",
     "jpeg": "image/jpeg",
     "heic": "image/heic",
+    "heif": "image/heif",
     "png": "image/png",
     "webp": "image/webp",
+    "gif": "image/gif",
+    "bmp": "image/bmp",
+    "tif": "image/tiff",
+    "tiff": "image/tiff",
     "dng": "image/x-adobe-dng",
+    "cr2": "image/x-canon-cr2",
+    "cr3": "image/x-canon-cr3",
+    "nef": "image/x-nikon-nef",
+    "arw": "image/x-sony-arw",
+    "orf": "image/x-olympus-orf",
+    "rw2": "image/x-panasonic-rw2",
+    "raw": "image/x-panasonic-raw",
+    "avif": "image/avif",
+    "svg": "image/svg+xml",
 }
-MEDIA_MIME = {**VIDEO_MIME, **PHOTO_MIME}
+AUDIO_MIME = {
+    "mp3": "audio/mpeg",
+    "m4a": "audio/mp4",
+    "wav": "audio/wav",
+    "aac": "audio/aac",
+    "flac": "audio/flac",
+    "ogg": "audio/ogg",
+    "opus": "audio/opus",
+    "aiff": "audio/aiff",
+    "aif": "audio/aiff",
+    "alac": "audio/alac",
+    "wma": "audio/x-ms-wma",
+    "caf": "audio/x-caf",
+    "amr": "audio/amr",
+    "mid": "audio/midi",
+    "midi": "audio/midi",
+}
+# Every other file is still listed, as DEFAULT_MIME. That deliberately covers HTML and XML: a browser
+# would run scripts in them.
+OTHER_MIME = {
+    "pdf": "application/pdf",
+    "txt": "text/plain",
+    "log": "text/plain",
+    "json": "application/json",
+    "zip": "application/zip",
+    "csv": "text/csv",
+    "md": "text/markdown",
+    "markdown": "text/markdown",
+}
+DEFAULT_MIME = "application/octet-stream"
+FILE_MIME = {**VIDEO_MIME, **PHOTO_MIME, **AUDIO_MIME, **OTHER_MIME}
 
 LOCKED_MESSAGE = "Unlock your iPhone and tap 'Trust This Computer' to browse read-only."
 # PairingError covers PasswordRequired, PairingDialogResponsePending, UserDeniedPairing and InvalidHostID.
@@ -234,12 +292,16 @@ class FolderScan:
             return self
         return next((hit for child in self.children if (hit := child.find(path))), None)
 
-    def to_node(self) -> dict[str, Any]:
+    def to_node(self, sizes: dict[str, int]) -> dict[str, Any]:
+        """FolderNode whose count and bytes cover the files in `sizes`, nested folders included."""
+        children = [child.to_node(sizes) for child in self.children]
+        own = [sizes[path] for path in self.files if path in sizes]
         return {
             "name": self.name,
             "path": self.path,
-            "itemCount": self.count,
-            "children": [child.to_node() for child in self.children],
+            "itemCount": len(own) + sum(child["itemCount"] for child in children),
+            "totalBytes": sum(own) + sum(child["totalBytes"] for child in children),
+            "children": children,
         }
 
 
@@ -273,6 +335,24 @@ def clean_media_path(path: str) -> str:
 
 def extension(path: str) -> str:
     return posixpath.splitext(path)[1].lstrip(".").lower()
+
+
+def kind_of(path: str) -> str:
+    ext = extension(path)
+    return "photo" if ext in PHOTO_MIME else "video" if ext in VIDEO_MIME else "audio" if ext in AUDIO_MIME else "other"
+
+
+def is_junk(name: str) -> bool:
+    """Hidden files and what operating systems and cameras leave behind; never listed or served."""
+    return name.startswith(".") or name.lower() in ("thumbs.db", "desktop.ini", "icon\r") or extension(name) == "thm"
+
+
+def clean_file_path(path: str) -> str:
+    """A `clean_media_path` that a listing would show."""
+    path = clean_media_path(path)
+    if any(part.startswith(".") for part in path.split("/")) or is_junk(posixpath.basename(path)):
+        raise HelperError(400, "unsupported_type", "System files are not available.")
+    return path
 
 
 def iso_utc(value: Any) -> str:
@@ -454,22 +534,31 @@ class DeviceManager:
 
     async def _scan_folder(self, afc: ReadOnlyAfc, path: str) -> FolderScan:
         scan = FolderScan(posixpath.basename(path), path)
-        maybe_dirs = []
+        unknown = []
         for name in sorted(await afc.listdir("/" + path)):
-            if name.startswith("."):
+            if is_junk(name):
                 continue
             child, ext = f"{path}/{name}", extension(name)
-            if ext in MEDIA_MIME:
+            # Familiar extensions are files. AAE edit sidecars are common enough to skip the round trip too.
+            if ext in FILE_MIME or ext == "aae":
                 scan.files.append(child)
-            elif not ext:  # .AAE/.THM and other sidecars always carry an extension; folders never do.
-                maybe_dirs.append(child)
-        for child in maybe_dirs:
+            else:
+                unknown.append(child)
+        for child in unknown:
             try:
-                if (await afc.stat("/" + child)).get("st_ifmt") == "S_IFDIR":
+                kind = (await afc.stat("/" + child)).get("st_ifmt")
+                if kind == "S_IFDIR":
                     scan.children.append(await self._scan_folder(afc, child))
+                elif kind == "S_IFREG":
+                    scan.files.append(child)
             except AfcException as exc:
-                log.warning("skipping unreadable folder %s: %s", child, exc)
+                log.warning("skipping unreadable entry %s: %s", child, exc)
         return scan
+
+    async def folders(self, device_id: str, refresh: bool = False) -> list[dict[str, Any]]:
+        """The folder tree with exact sizes. The stats behind them are shared with `media`."""
+        sizes = {item["relativePath"]: item["sizeBytes"] for item in await self.media(device_id, refresh=refresh)}
+        return [(await self.tree(device_id)).to_node(sizes)]
 
     async def media(self, device_id: str, folder: Optional[str] = None, refresh: bool = False) -> list[dict[str, Any]]:
         folder = clean_media_path(folder) if folder else "DCIM"
@@ -513,9 +602,9 @@ class DeviceManager:
             "relativePath": path,
             "folderPath": posixpath.dirname(path),
             "filename": posixpath.basename(path),
-            "kind": "video" if ext in VIDEO_MIME else "photo",
+            "kind": kind_of(path),
             "ext": ext,
-            "mimeType": MEDIA_MIME[ext],
+            "mimeType": FILE_MIME.get(ext, DEFAULT_MIME),
             "sizeBytes": stat["st_size"],
             "createdAt": iso_utc(stat["st_birthtime"]),
             "modifiedAt": iso_utc(stat["st_mtime"]),
@@ -609,15 +698,19 @@ class AfcStreamResponse(Response):
         self.start, self.end = byte_range or (0, remote.size - 1)
         self.background = None
         self.status_code = 206 if byte_range else 200
+        mime = FILE_MIME.get(extension(remote.path), DEFAULT_MIME)
         headers = {
             "Accept-Ranges": "bytes",
             "Content-Length": str(self.end - self.start + 1),
-            "Content-Type": MEDIA_MIME.get(extension(remote.path), "application/octet-stream"),
+            "Content-Type": mime,
             "ETag": remote.etag,
             # no-store keeps WebKit from writing the video to its own disk cache.
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
         }
+        if mime == PHOTO_MIME["svg"]:
+            # Opened as a page, an SVG could run scripts that read the token from its own URL.
+            headers["Content-Security-Policy"] = "sandbox"
         if byte_range:
             headers["Content-Range"] = f"bytes {self.start}-{self.end}/{remote.size}"
         self.init_headers(headers)
@@ -727,7 +820,7 @@ async def photo_thumbnail(remote: RemoteFile) -> bytes:
             if os.path.exists(target):
                 return Path(target).read_bytes()
         # ffmpeg decodes only one tile of a HEIC, which would be a wrong picture rather than a fallback.
-        if extension(remote.path) != "heic":
+        if extension(remote.path) not in ("heic", "heif"):
             code, out, _ = await run_tool(
                 find_tool("ffmpeg"), "-v", "error", "-i", source, "-frames:v", "1", "-vf",
                 f"scale=w='min({THUMB_SIZE},iw)':h=-2,format=yuvj420p", "-f", "image2pipe", "-vcodec", "mjpeg",
@@ -757,10 +850,21 @@ def orientation_of(width: int, height: int) -> str:
 
 
 def summarize_probe(raw: dict[str, Any]) -> dict[str, Any]:
+    """Clip metadata. Audio files only have a duration and codec; their cover art is not a video track."""
     streams = raw.get("streams", [])
-    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    video = next(
+        (s for s in streams if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic")), None
+    )
     if video is None:
-        raise HelperError(422, "undecodable", "No video track was found.")
+        if audio is None:
+            raise HelperError(422, "undecodable", "No video or audio track was found.")
+        duration = raw.get("format", {}).get("duration") or audio.get("duration")
+        return {
+            "codec": audio.get("codec_name", ""),
+            "hasAudio": True,
+            **({"durationSec": round(float(duration), 3)} if duration else {}),
+        }
     width, height = int(video.get("width", 0)), int(video.get("height", 0))
     rotation = next((int(d["rotation"]) for d in video.get("side_data_list", []) if "rotation" in d), 0)
     if abs(rotation) % 180 == 90:  # iPhones store portrait clips as rotated landscape.
@@ -771,7 +875,7 @@ def summarize_probe(raw: dict[str, Any]) -> dict[str, Any]:
         "codec": video.get("codec_name", ""),
         "orientation": orientation_of(width, height),
         "is4k": max(width, height) >= 3840,
-        "hasAudio": any(s.get("codec_type") == "audio" for s in streams),
+        "hasAudio": audio is not None,
     }
     duration = raw.get("format", {}).get("duration") or video.get("duration")
     if duration:
@@ -782,13 +886,13 @@ def summarize_probe(raw: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-async def probe_video(stream_url: str) -> dict[str, Any]:
+async def probe_clip(stream_url: str) -> dict[str, Any]:
     code, out, _ = await run_tool(
         find_tool("ffprobe"), "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", stream_url,
         timeout=30,
     )  # fmt: skip
     if code != 0:
-        raise HelperError(422, "undecodable", "This video could not be read.")
+        raise HelperError(422, "undecodable", "This clip could not be read.")
     return summarize_probe(json.loads(out))
 
 
@@ -860,7 +964,7 @@ class LocalCopy:
 
 
 async def pull(manager: DeviceManager, device_id: str, path: str, dest: str) -> dict[str, Any]:
-    remote = await RemoteFile(manager, device_id, clean_media_path(path)).stat()
+    remote = await RemoteFile(manager, device_id, clean_file_path(path)).stat()
     try:
         copy = LocalCopy(dest)
     except OSError as exc:
@@ -918,16 +1022,14 @@ def create_app(manager: DeviceManager, port: int, token: str) -> Any:
 
     def with_urls(item: dict[str, Any]) -> dict[str, Any]:
         serial, path = item["deviceId"], item["relativePath"]
-        return {**item, "thumbUrl": device_url("thumb", serial, path), "streamUrl": device_url("stream", serial, path)}
+        thumb = device_url("thumb", serial, path) if item["kind"] in ("photo", "video") else ""
+        return {**item, "thumbUrl": thumb, "streamUrl": device_url("stream", serial, path)}
 
     def truthy(request: Request, name: str) -> bool:
         return request.query_params.get(name, "").lower() in ("1", "true", "yes")
 
     def media_target(request: Request) -> tuple[str, str]:
-        path = clean_media_path(request.query_params.get("path", ""))
-        if extension(path) not in MEDIA_MIME:
-            raise HelperError(400, "unsupported_type", "That is not a supported photo or video.")
-        return request.path_params["serial"], path
+        return request.path_params["serial"], clean_file_path(request.query_params.get("path", ""))
 
     async def health(_: Request) -> Response:
         try:
@@ -951,8 +1053,7 @@ def create_app(manager: DeviceManager, port: int, token: str) -> Any:
         return JSONResponse(await manager.list_devices())
 
     async def folders(request: Request) -> Response:
-        tree = await manager.tree(request.path_params["serial"], truthy(request, "refresh"))
-        return JSONResponse([tree.to_node()])
+        return JSONResponse(await manager.folders(request.path_params["serial"], truthy(request, "refresh")))
 
     async def media(request: Request) -> Response:
         items = await manager.media(
@@ -975,7 +1076,10 @@ def create_app(manager: DeviceManager, port: int, token: str) -> Any:
 
     async def thumb(request: Request) -> Response:
         serial, path = media_target(request)
-        if extension(path) in VIDEO_MIME:
+        kind = kind_of(path)
+        if kind not in ("photo", "video"):
+            raise HelperError(404, "no_thumbnail", "This kind of file has no thumbnail.")
+        if kind == "video":
             async with video_jobs:
                 data = await video_thumbnail(device_url("stream", serial, path))
         else:
@@ -987,14 +1091,18 @@ def create_app(manager: DeviceManager, port: int, token: str) -> Any:
 
     async def probe(request: Request) -> Response:
         serial, path = media_target(request)
+        kind = kind_of(path)
+        if kind == "other":
+            raise HelperError(415, "unsupported_type", "Only photos, videos and audio have metadata to read.")
         remote = await RemoteFile(manager, serial, path).stat()
         session = await manager.session(serial)
         key = (path, remote.size)
         if key not in session.probes:
             async with probe_jobs:
-                is_video = extension(path) in VIDEO_MIME
                 session.probes[key] = (
-                    await probe_video(device_url("stream", serial, path)) if is_video else await probe_photo(remote)
+                    await probe_photo(remote)
+                    if kind == "photo"
+                    else await probe_clip(device_url("stream", serial, path))
                 )
         return JSONResponse({"relativePath": path, "sizeBytes": remote.size, **session.probes[key]})
 
@@ -1072,7 +1180,7 @@ async def run_command(args: argparse.Namespace) -> Any:
         if args.command == "devices":
             return await manager.list_devices()
         if args.command == "folders":
-            return [(await manager.tree(args.serial)).to_node()]
+            return await manager.folders(args.serial)
         if args.command == "media":
             # There is no server behind these items, so there are no URLs to hand out.
             return [{**item, "thumbUrl": "", "streamUrl": ""} for item in await manager.media(args.serial, args.folder)]
@@ -1090,7 +1198,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("devices", help="list connected iPhones and iPads")
     commands.add_parser("folders", help="print the DCIM folder tree").add_argument("serial")
-    media = commands.add_parser("media", help="list photos and videos")
+    media = commands.add_parser("media", help="list files")
     media.add_argument("serial")
     media.add_argument("--folder")
     puller = commands.add_parser("pull", help="copy one file into .mosaic/selected_media/ with SHA-256")

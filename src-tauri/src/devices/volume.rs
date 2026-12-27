@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use walkdir::WalkDir;
 
-use super::{check_relative, extension, media_type, DeviceError, DeviceResult, RawFile};
+use super::{check_relative, is_junk, DeviceError, DeviceResult, RawFile};
 use crate::models::DeviceInfo;
 
 /// A listing older than this is rescanned on request.
@@ -60,15 +60,12 @@ fn scan(root: &Path) -> std::io::Result<Vec<RawFile>> {
     });
     let mut files = Vec::new();
     for entry in visible.flatten() {
-        if !entry.file_type().is_file() {
+        if !entry.file_type().is_file() || is_junk(&entry.file_name().to_string_lossy()) {
             continue;
         }
         let Some(relative_path) = entry.path().strip_prefix(root).ok().and_then(Path::to_str) else {
             continue;
         };
-        if media_type(&extension(relative_path)).is_none() {
-            continue;
-        }
         let Ok(meta) = entry.metadata() else { continue };
         files.push(RawFile {
             relative_path: relative_path.to_string(),
@@ -234,7 +231,7 @@ impl VolumeLayer {
     pub async fn add_local_folder(&self, path: &Path) -> DeviceResult<DeviceInfo> {
         let path = path.canonicalize().map_err(|_| DeviceError::new(404, "That folder does not exist."))?;
         if !path.is_dir() || path == Path::new("/") {
-            return Err(DeviceError::new(400, "Choose a folder that contains photos or videos."));
+            return Err(DeviceError::new(400, "Choose a folder on this Mac or on a drive."));
         }
         // The same id `media-bridge` uses when it reads a folder without the app.
         let id = format!("local:{}", path.display());
@@ -260,20 +257,27 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[tokio::test]
-    async fn catalogs_media_and_refuses_symlink_escapes() {
+    async fn catalogs_every_file_and_refuses_symlink_escapes() {
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("secret.mov"), b"secret").unwrap();
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("DCIM/.hidden")).unwrap();
-        for name in ["DCIM/a.MOV", "DCIM/._a.MOV", "DCIM/.hidden/b.mov", "DCIM/notes.txt", "c.jpg"] {
+        let listed = ["DCIM/README", "DCIM/a.MOV", "DCIM/notes.txt", "c.jpg", "song.mp3"];
+        let junk =
+            ["DCIM/._a.MOV", "DCIM/.hidden/b.mov", ".DS_Store", "Thumbs.db", "Desktop.ini", "DCIM/a.THM"];
+        for name in listed.iter().chain(&junk) {
             std::fs::write(dir.path().join(name), b"12345").unwrap();
         }
         symlink(outside.path().join("secret.mov"), dir.path().join("link.mov")).unwrap();
 
         let layer = Arc::new(VolumeLayer::new("/nonexistent".into()));
         let device = layer.add_local_folder(dir.path()).await.unwrap();
-        assert_eq!((device.item_count, device.total_bytes), (Some(2), Some(10)));
+        assert_eq!((device.item_count, device.total_bytes), (Some(5), Some(25)));
         assert!(device.read_only);
+        let mut names: Vec<_> =
+            layer.files(&device.id).await.unwrap().iter().map(|f| f.relative_path.clone()).collect();
+        names.sort();
+        assert_eq!(names, listed);
         assert!(layer.resolve(&device.id, "DCIM/a.MOV").await.is_ok());
         assert_eq!(layer.resolve(&device.id, "link.mov").await.unwrap_err().status, 404);
         assert_eq!(layer.resolve(&device.id, "../x.mov").await.unwrap_err().status, 400);

@@ -62,6 +62,7 @@ pub struct MediaItem {
     pub relative_path: String,
     pub folder_path: String,
     pub filename: String,
+    /// `photo`, `video`, `audio` or `other`.
     pub kind: String,
     pub ext: String,
     pub mime_type: String,
@@ -76,6 +77,7 @@ pub struct MediaItem {
     pub orientation: Option<String>,
     #[serde(rename = "is4k")]
     pub is_4k: Option<bool>,
+    /// Empty for `audio` and `other`, which have no thumbnail.
     pub thumb_url: String,
     pub stream_url: String,
 }
@@ -85,8 +87,12 @@ pub struct MediaItem {
 pub struct FolderNode {
     pub name: String,
     pub path: String,
+    /// Files in this folder and every folder below it.
     #[serde(default)]
     pub item_count: u64,
+    /// Size of the same files `item_count` counts.
+    #[serde(default)]
+    pub total_bytes: u64,
     #[serde(default)]
     pub children: Vec<FolderNode>,
 }

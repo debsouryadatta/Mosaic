@@ -129,23 +129,6 @@ struct LocalQuery {
     path: String,
 }
 
-fn local_mime(path: &str) -> &'static str {
-    let ext = extension(path);
-    if let Some((_, mime)) = media_type(&ext) {
-        return mime;
-    }
-    match ext.as_str() {
-        "webm" => "video/webm",
-        "wav" => "audio/wav",
-        "mp3" => "audio/mpeg",
-        "m4a" => "audio/mp4",
-        "gif" => "image/gif",
-        "json" => "application/json",
-        // Deliberately not HTML or SVG: a browser would run scripts in them.
-        _ => "application/octet-stream",
-    }
-}
-
 async fn local_file(
     State(core): Core,
     Query(query): Query<LocalQuery>,
@@ -161,7 +144,8 @@ async fn local_file(
         }
     })?;
     let request = StreamRequest::new(&headers, method == Method::HEAD);
-    Ok(file_response(&path, local_mime(&query.path), &request, ()).await?)
+    let (_, mime) = media_type(&extension(&query.path));
+    Ok(file_response(&path, mime, &request, ()).await?)
 }
 
 #[derive(Default, Deserialize)]
@@ -301,6 +285,19 @@ mod tests {
             request.send().await.unwrap()
         }
 
+        /// Lists until background probing has filled in the file's duration.
+        async fn probed(&self, device: &str, path: &str) -> MediaItem {
+            for _ in 0..100 {
+                let items = self.core.devices.media(device, None).await.unwrap();
+                let item = items.into_iter().find(|item| item.relative_path == path).unwrap();
+                if item.duration_sec.is_some() {
+                    return item;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("{path} was never probed");
+        }
+
         async fn wait_for(&self, event: &str, check: impl Fn(&Value) -> bool) {
             for _ in 0..100 {
                 if self.events.lock().unwrap().iter().any(|(e, payload)| e == event && check(payload)) {
@@ -314,6 +311,19 @@ mod tests {
 
     fn header<'a>(response: &'a Response, name: &str) -> &'a str {
         response.headers().get(name).map(|v| v.to_str().unwrap()).unwrap_or_default()
+    }
+
+    /// Silence as 8-bit mono at 8 kHz.
+    fn wav(seconds: u32) -> Vec<u8> {
+        let size = seconds * 8000;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + size).to_le_bytes());
+        bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        bytes.extend([8000u32.to_le_bytes(), 8000u32.to_le_bytes()].concat());
+        bytes.extend(b"\x01\0\x08\0data");
+        bytes.extend(size.to_le_bytes());
+        bytes.resize(44 + size as usize, 128);
+        bytes
     }
 
     fn pick(item: &MediaItem, status: &str) -> SelectionItem {
@@ -402,6 +412,83 @@ mod tests {
         assert_eq!(folders[0].children[0].children[0].path, "DCIM/100 APPLE");
         let scoped = app.core.devices.media(&device, Some("DCIM/100 APPLE")).await.unwrap();
         assert_eq!(scoped.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn streams_audio_and_other_files_without_thumbnails() {
+        let app = App::start().await;
+        let root = app.dir.path().join("card");
+        std::fs::create_dir_all(root.join("Audio/Memos")).unwrap();
+        let bytes: Vec<u8> = (0..500u32).map(|i| (i % 251) as u8).collect();
+        let files = [
+            ("Audio/song.mp3", "audio", "audio/mpeg"),
+            ("Audio/Memos/memo.m4a", "audio", "audio/mp4"),
+            ("notes.pdf", "other", "application/pdf"),
+            ("page.html", "other", "application/octet-stream"),
+            ("README", "other", "application/octet-stream"),
+            ("logo.svg", "photo", "image/svg+xml"),
+        ];
+        for (name, ..) in files {
+            std::fs::write(root.join(name), &bytes).unwrap();
+        }
+        let state = || -> Vec<_> {
+            let walk = walkdir::WalkDir::new(&root).sort_by_file_name();
+            let entries = walk.into_iter().map(|entry| entry.unwrap());
+            entries.map(|e| (e.path().to_owned(), e.metadata().unwrap().modified().unwrap())).collect()
+        };
+        let before = state();
+        let device = app.core.devices.volumes.add_local_folder(&root).await.unwrap();
+        assert_eq!((device.item_count, device.total_bytes), (Some(6), Some(3000)));
+
+        let items = app.core.devices.media(&device.id, None).await.unwrap();
+        assert_eq!(items.len(), files.len());
+        for (name, kind, mime) in files {
+            let item = items.iter().find(|item| item.relative_path == name).unwrap();
+            assert_eq!((item.kind.as_str(), item.mime_type.as_str()), (kind, mime), "{name}");
+            let part = app.get(&item.stream_url, Some("bytes=100-199")).await;
+            assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT, "{name}");
+            assert_eq!(header(&part, "content-type"), mime);
+            assert_eq!(header(&part, "accept-ranges"), "bytes");
+            assert_eq!(header(&part, "content-range"), "bytes 100-199/500");
+            let sandbox = if name == "logo.svg" { "sandbox" } else { "" };
+            assert_eq!(header(&part, "content-security-policy"), sandbox, "{name}");
+            assert_eq!(part.bytes().await.unwrap(), bytes[100..200]);
+            if kind != "photo" {
+                assert_eq!(item.thumb_url, "", "{name}");
+                let thumb = app.get(&app.core.urls.thumb(&device.id, name), None).await;
+                assert_eq!(thumb.status(), StatusCode::NOT_FOUND, "{name}");
+            }
+        }
+
+        let tree = app.core.devices.folders(&device.id).await.unwrap().remove(0);
+        let audio = &tree.children[0];
+        assert_eq!((tree.item_count, tree.total_bytes), (6, 3000));
+        assert_eq!((audio.path.as_str(), audio.item_count, audio.total_bytes), ("Audio", 2, 1000));
+        assert_eq!((audio.children[0].path.as_str(), audio.children[0].total_bytes), ("Audio/Memos", 500));
+        assert_eq!(state(), before, "browsing must not change the device");
+    }
+
+    #[tokio::test]
+    async fn pulls_approved_audio_and_files_without_an_extension() {
+        let app = App::start().await;
+        let ws = app.open_workspace().await;
+        let root = app.dir.path().join("card");
+        for folder in ["a", "b"] {
+            std::fs::create_dir_all(root.join(folder)).unwrap();
+            std::fs::write(root.join(folder).join("README"), folder).unwrap();
+        }
+        std::fs::write(root.join("song.mp3"), b"music").unwrap();
+        std::fs::write(root.join("empty.txt"), b"").unwrap();
+        let device = app.core.devices.volumes.add_local_folder(&root).await.unwrap().id;
+        let items = app.core.devices.media(&device, None).await.unwrap();
+        let items: Vec<_> = items.iter().map(|item| pick(item, "approved")).collect();
+        app.core.save_selection(SelectionFile { items, ..Default::default() }).await.unwrap();
+        let result = app.core.pull_approved(None).await.unwrap();
+        assert_eq!((result.pulled.len(), result.failed.len(), result.total_bytes), (4, 0, 7), "{result:?}");
+        let folder = data_dir(&ws).join("selected_media");
+        assert_eq!(std::fs::read(folder.join("song.mp3")).unwrap(), b"music");
+        let names = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap());
+        assert!(names.into_iter().all(|name| !name.ends_with('.')), "no stray dot without an extension");
     }
 
     #[tokio::test]
@@ -630,6 +717,10 @@ mod tests {
         let icon = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("icons/128x128.png");
         std::fs::create_dir(assets.path().join("phone/DCIM/101APPLE")).unwrap();
         std::fs::copy(icon, assets.path().join("phone/DCIM/101APPLE/IMG_0002.PNG")).unwrap();
+        let extras = assets.path().join("phone/DCIM/102MIXED/Memos");
+        std::fs::create_dir_all(&extras).unwrap();
+        std::fs::write(extras.join("memo.wav"), wav(2)).unwrap();
+        std::fs::write(extras.join("../notes.pdf"), b"%PDF").unwrap();
         std::fs::create_dir(assets.path().join("scripts")).unwrap();
         std::fs::write(
             assets.path().join("scripts/iphone_afc_helper.py"),
@@ -672,7 +763,27 @@ mod tests {
         );
         let head = app.client.head(&item.stream_url).send().await.unwrap();
         assert_eq!((head.status(), header(&head, "content-length")), (StatusCode::OK, "700000"));
-        assert_eq!(app.core.devices.folders("iphone:GOOD").await.unwrap()[0].path, "DCIM");
+
+        let tree = app.core.devices.folders("iphone:GOOD").await.unwrap().remove(0);
+        let mixed = tree.children.iter().find(|c| c.path == "DCIM/102MIXED").unwrap();
+        assert_eq!((tree.path.as_str(), tree.item_count), ("DCIM", 4));
+        assert_eq!(tree.total_bytes, tree.children.iter().map(|c| c.total_bytes).sum::<u64>());
+        assert_eq!((mixed.item_count, mixed.total_bytes), (2, wav(2).len() as u64 + 4));
+        assert_eq!(mixed.children[0].total_bytes, wav(2).len() as u64);
+
+        let mut extras = app.core.devices.media("iphone:GOOD", Some("DCIM/102MIXED")).await.unwrap();
+        extras.sort_by(|a, b| a.kind.cmp(&b.kind));
+        for (item, mime) in extras.iter().zip(["audio/wav", "application/pdf"]) {
+            let part = app.get(&item.stream_url, Some("bytes=0-3")).await;
+            assert_eq!((part.status(), header(&part, "content-type")), (StatusCode::PARTIAL_CONTENT, mime));
+            assert_eq!(item.thumb_url, "");
+            let thumb = app.get(&app.core.urls.thumb("iphone:GOOD", &item.relative_path), None).await;
+            assert_eq!(thumb.status(), StatusCode::NOT_FOUND);
+        }
+        if crate::tools::find_binary("ffprobe").is_some() {
+            let memo = app.probed("iphone:GOOD", "DCIM/102MIXED/Memos/memo.wav").await;
+            assert_eq!((memo.duration_sec, memo.codec.as_deref()), (Some(2.0), Some("pcm_u8")));
+        }
 
         let photo = app.core.devices.media("iphone:GOOD", Some("DCIM/101APPLE")).await.unwrap().remove(0);
         for _ in 0..2 {
@@ -710,6 +821,8 @@ mod tests {
         };
         make(&["testsrc=size=360x640:rate=30:duration=2", "-pix_fmt", "yuv420p"], "clip.mp4");
         make(&["testsrc=size=900x600:rate=1:duration=1", "-frames:v", "1"], "photo.png");
+        make(&["sine=duration=3", "-c:a", "aac"], "song.m4a");
+        std::fs::write(folder.join("notes.txt"), b"not media").unwrap();
         let device = app.core.devices.volumes.add_local_folder(FsPath::new(&folder)).await.unwrap().id;
 
         // A slow device answers without durations first, then announces them.
@@ -723,7 +836,15 @@ mod tests {
         let clip = items.iter().find(|i| i.kind == "video").unwrap();
         assert_eq!((clip.width, clip.height, clip.fps), (Some(360), Some(640), Some(30.0)));
         assert_eq!((clip.duration_sec, clip.orientation.as_deref()), (Some(2.0), Some("vertical")));
-        for item in &items {
+        let song = app.probed(&device, "song.m4a").await;
+        assert_eq!((song.kind.as_str(), song.codec.as_deref()), ("audio", Some("aac")));
+        assert!((song.duration_sec.unwrap() - 3.0).abs() < 0.1, "{:?}", song.duration_sec);
+        assert_eq!((song.width, song.orientation, song.is_4k), (None, None, None));
+        let notes = items.iter().find(|i| i.kind == "other").unwrap();
+        let modified = notes.modified_at.as_deref().unwrap();
+        let key = format!("{device}|notes.txt|{}|{modified}", notes.size_bytes);
+        assert_eq!(app.core.devices.prober.cached(&key), None, "never handed to ffprobe");
+        for item in items.iter().filter(|i| matches!(i.kind.as_str(), "photo" | "video")) {
             let response = app.get(&item.thumb_url, None).await;
             assert_eq!(response.status(), 200, "{}", item.filename);
             assert_eq!(header(&response, "content-type"), "image/jpeg");

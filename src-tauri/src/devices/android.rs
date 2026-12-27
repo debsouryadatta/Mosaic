@@ -11,7 +11,7 @@ use axum::http::Response;
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
-use super::{check_media_path, media_type, DeviceError, DeviceResult, RawFile, Reader};
+use super::{check_media_path, DeviceError, DeviceResult, RawFile, Reader};
 use crate::models::DeviceInfo;
 use crate::range::{media_response, ByteRange, StreamRequest};
 use crate::tools;
@@ -108,7 +108,7 @@ fn parse_adb_devices(output: &str) -> Vec<AdbDevice> {
         .collect()
 }
 
-/// Parses `size|mtime|path` lines and drops anything that is not a visible photo or video.
+/// Parses `size|mtime|path` lines and drops hidden files and system leftovers.
 fn parse_adb_listing(output: &str) -> Vec<RawFile> {
     output
         .lines()
@@ -384,14 +384,9 @@ impl AndroidLayer {
 
     async fn list_adb(&self, serial: &str) -> DeviceResult<Vec<RawFile>> {
         let folders = FOLDERS.map(|f| quote(&format!("{ROOT}/{f}"))).join(" ");
-        let names = ["jpg", "jpeg", "heic", "png", "webp", "dng", "mov", "mp4", "m4v"]
-            .map(|ext| {
-                debug_assert!(media_type(ext).is_some());
-                format!("-iname '*.{ext}'")
-            })
-            .join(" -o ");
-        let script =
-            format!(r"find {folders} -type f \( {names} \) -exec stat -c '%s|%Y|%n' {{}} + 2>/dev/null");
+        let script = format!(
+            "find {folders} -name '.*' -prune -o -type f -exec stat -c '%s|%Y|%n' {{}} + 2>/dev/null"
+        );
         let args = ["-s", serial, "exec-out", &script];
         let output = tools::run(&self.adb, &args, Duration::from_secs(120)).await?;
         let files = parse_adb_listing(&String::from_utf8_lossy(&output.stdout));
@@ -535,9 +530,11 @@ mod tests {
     fn parses_adb_listing_and_skips_unsafe_entries() {
         let files = parse_adb_listing(
             "1024|1735000000|/sdcard/DCIM/Camera/it's | one.mp4\r\n\
-             5|1|/sdcard/DCIM/.thumbnails/a.jpg\n7|1|/data/secret.mp4\nfind: error\n",
+             5|1|/sdcard/DCIM/.thumbnails/a.jpg\n7|1|/data/secret.mp4\nfind: error\n\
+             9|1|/sdcard/DCIM/memo.amr\n4|1|/sdcard/DCIM/Thumbs.db\n",
         );
-        assert_eq!(files.len(), 1);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[1].relative_path, "DCIM/memo.amr");
         assert_eq!(files[0].relative_path, "DCIM/Camera/it's | one.mp4");
         assert_eq!(files[0].size, 1024);
     }
@@ -585,6 +582,10 @@ mod tests {
         std::fs::create_dir_all(sdcard.join("DCIM/Camera")).unwrap();
         let bytes: Vec<u8> = (0..BLOCK * 3 + 123).map(|i| (i % 253) as u8).collect();
         std::fs::write(sdcard.join("DCIM/Camera/it's 1.mp4"), &bytes).unwrap();
+        std::fs::create_dir(sdcard.join("DCIM/.thumbnails")).unwrap();
+        for name in ["DCIM/.thumbnails/1.jpg", "DCIM/.nomedia", "DCIM/memo.amr", "DCIM/notes"] {
+            std::fs::write(sdcard.join(name), b"123").unwrap();
+        }
         let adb = dir.path().join("adb");
         let script = format!(
             "#!/bin/sh\nif [ \"$1\" = devices ]; then printf 'List of devices attached\\nS1 device model:Pixel_8\\n'; exit; fi\n\
@@ -603,9 +604,10 @@ mod tests {
             ("adb:S1", "Pixel 8", "ready")
         );
         let files = layer.files("adb:S1").await.unwrap();
-        assert_eq!((files.len(), files[0].size), (1, bytes.len() as u64));
         let path = "DCIM/Camera/it's 1.mp4";
-        assert_eq!(files[0].relative_path, path);
+        let mut listed: Vec<_> = files.iter().map(|f| (f.relative_path.as_str(), f.size)).collect();
+        listed.sort();
+        assert_eq!(listed, [(path, bytes.len() as u64), ("DCIM/memo.amr", 3), ("DCIM/notes", 3)]);
 
         let total = bytes.len();
         for (start, end) in [(0, 0), (10, 99), (65_535, 65_536), (100_000, total - 1), (total - 1, total - 1)]

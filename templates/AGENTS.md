@@ -57,7 +57,7 @@ message and act on it instead of retrying blindly.
 ```bash
 media-bridge devices
 media-bridge folders        --device <id>
-media-bridge list           --device <id> [--folder DCIM/102APPLE] [--kind photo|video] [--limit 100 --offset 0]
+media-bridge list           --device <id> [--folder DCIM/102APPLE] [--kind photo|video|audio|other] [--limit 100 --offset 0]
 media-bridge metadata       --device <id> --path <relativePath>
 media-bridge extract-frames --workspace . --device <id> --path <relativePath> [--fps 0.5] [--start 0] [--end 120]
 media-bridge extract-audio  --workspace . --device <id> --path <relativePath>
