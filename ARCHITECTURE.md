@@ -1,14 +1,16 @@
 # Mosaic — Production Architecture & Shared Contracts
 
-All modules (Tauri v2 Rust backend, React + TypeScript frontend, iPhone AFC helper, Swift ImageCaptureCore helper, `media-bridge` CLI, and Agent templates) MUST conform to these exact contracts.
+All modules (Tauri v2 Rust backend, headless server, React + TypeScript frontend, iPhone AFC helper, Swift ImageCaptureCore helper, `media-bridge` CLI, and Agent templates) MUST conform to these exact contracts.
+
+Mosaic runs on macOS, Linux and Windows, as a desktop app or without a window. [Section 7](#7-platforms) lists what differs per system and [section 8](#8-headless-mode-and-the-single-instance-rule) covers headless mode.
 
 ---
 
 ## 1. Non-Negotiable Core Guarantees
-1. **100% Read-Only USB Layer:** Zero write, delete, rename, move, or mutate operations exist anywhere in `src-tauri/src/devices/` or `scripts/iphone_afc_helper.py` or `helpers/iccore/`. All file opens on USB devices use read-only flags (`"r"` / `OpenOptions::new().read(true)`).
-2. **Zero Permanent Bulk Copying:** Browsing, thumbnails, and video playback NEVER copy full media files to permanent storage. Only explicitly user-approved files are copied into `<workspace>/.mosaic/selected_media/` (with SHA-256 checksum verification).
+1. **100% Read-Only USB Layer:** Zero write, delete, rename, move, or mutate operations exist anywhere in `src-tauri/src/devices/` or `scripts/iphone_afc_helper.py` or `helpers/iccore/`. All file opens on USB devices use read-only flags (`"r"` / `OpenOptions::new().read(true)`). This holds on every system, in desktop and headless mode, and with auto-approval on or off.
+2. **Zero Permanent Bulk Copying:** Browsing, thumbnails, and video playback NEVER copy full media files to permanent storage. Only approved files are copied into `<workspace>/.mosaic/selected_media/` (with SHA-256 checksum verification). Files are approved by the user, or by `write-selection` while the user has `autoApprove` on.
 3. **Complete Storage & Cleanup Transparency:**
-   - Every byte Mosaic stores on the MacBook Pro falls into 3 explicit buckets tracked live in `StorageInventory`:
+   - Every byte Mosaic stores on the computer falls into 3 explicit buckets tracked live in `StorageInventory`:
      1. `thumbnail_cache`: Bounded LRU thumbnail cache (default `150 MB` cap, configurable `50–500 MB`, stored in app cache dir).
      2. `temp_cache`: `<workspace>/.mosaic/temp_cache/` (agent extracted frames, audio WAVs, Android MTP single-clip buffers). Auto-cleared after render completes (when enabled) and on app quit (when enabled).
      3. `permanent_data`: `<workspace>/.mosaic/selected_media/` (copied approved originals) and `<workspace>/.mosaic/output/` (final rendered videos), plus workspace JSON metadata.
@@ -37,6 +39,7 @@ All workspace runtime data lives in one `.mosaic/` directory. Only the agent gui
     ├── output/           # Finished videos
     ├── selection.json    # SelectionFile
     ├── status.json       # StatusFile
+    ├── settings.json     # Settings shared with agents, including autoApprove
     ├── manifest.json     # Workspace name and creation date
     ├── bridge.json       # BridgeInfo + workspacePath, mode 0600, removed on quit. Secret: never print the token
     └── state.lock        # flock shared by the app and media-bridge
@@ -68,10 +71,10 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
   "id": "iphone:00008140-...",
   "name": "iPhone 16 Pro",
   "kind": "iphone" | "volume" | "android_adb" | "android_mtp" | "local_folder",
-  "protocol": "AFC + ImageCaptureCore" | "macOS Volume" | "ADB" | "MTP (Plug & Play)" | "Local Folder",
+  "protocol": "AFC + ImageCaptureCore" | "AFC (USB)" | "macOS Volume" | "Linux Volume" | "Windows Volume" | "ADB" | "MTP (Plug & Play)" | "Local Folder",
   "status": "ready" | "locked" | "mtp_fallback" | "disconnected" | "error",
   "statusMessage": "Optional human message (e.g. Unlock iPhone & tap Trust This Computer)",
-  "mountPath": "/Volumes/SANDISK_2TB or /DCIM",
+  "mountPath": "/Volumes/SANDISK_2TB, /media/user/SANDISK_2TB, E:\\ or /DCIM",
   "itemCount": 4218,
   "totalBytes": 73443940761,
   "readOnly": true
@@ -164,6 +167,9 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 ```
 
 ### Workspace `.mosaic/status.json` (`StatusFile`)
+Scan coverage tracks extraction for the declared scope. A new `set-status --state analyzing --new-scan
+--total N` resets previous coverage and counters. Resuming and reinspecting use the same scan.
+
 ```json
 {
   "state": "idle" | "analyzing" | "pulling" | "rendering" | "cleaning" | "completed" | "error",
@@ -181,6 +187,8 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
   "updatedAt": "2026-12-26T18:05:00Z",
   "coverage": [
     {
+      "deviceId": "iphone:...",
+      "relativePath": "DCIM/102APPLE/IMG_4821.MOV",
       "filename": "IMG_4821.MOV",
       "durationSec": 84.2,
       "percentScanned": 100,
@@ -262,7 +270,9 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
   "overallTotal": 7,
   "systemSummary": {
     "arch": "arm64",
+    "os": "macos" | "linux" | "windows",
     "osVersion": "macOS 27.0.1",
+    "mode": "desktop" | "headless",
     "ramMb": 24.0,
     "bridgeUrl": "http://127.0.0.1:49218",
     "bridgeLatencyMs": 0.4,
@@ -270,7 +280,7 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
   },
   "checks": [
     {
-      "id": "ffmpeg" | "pymobiledevice3" | "iccore" | "adb" | "libmtp" | "volumes" | "bridge",
+      "id": "ffmpeg" | "pymobiledevice3" | "iccore" | "adb" | "libmtp" | "volumes" | "bridge" | "usbmuxd" | "photo_tools" | "editing_tools",
       "name": "FFmpeg & FFprobe",
       "detail": "v9.0.2 · /opt/homebrew/bin/ffmpeg",
       "subtext": "Hardware VideoToolbox HEVC Active",
@@ -283,7 +293,9 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 }
 ```
 
-`systemSummary.ramMb` is the resident memory (RSS) of the Mosaic process in MB, rounded to 1 decimal place (`24.0` if it cannot be read). WebKit renders the window in separate processes that are not included.
+`systemSummary.ramMb` is the resident memory (RSS) of the Mosaic process in MB, rounded to 1 decimal place (`24.0` if it cannot be read). On macOS, WebKit renders the window in separate processes that are not included.
+
+`os` and `mode` are optional for the UI. It takes shortcuts (`⌘` or `Ctrl`), the file manager name and the titlebar inset from `os`, and falls back to `navigator.platform` until the first health report arrives (`src/lib/platform.ts`). `arm64` is labelled Apple Silicon only on macOS. `installCommand` always matches the running system.
 
 ### `AppSettings`
 ```json
@@ -295,9 +307,19 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
   "autoClearTempAfterRender": true,
   "autoClearTempOnQuit": true,
   "tempWarningGb": 2.0,
-  "defaultWorkspaceDir": "/Users/debsouryadatta/Desktop/neel/Coding/3.0/Mosaic/workspace"
+  "defaultWorkspaceDir": "/path/to/the/T3 Code project",
+  "autoApprove": true
 }
 ```
+
+- `defaultWorkspaceDir` is the T3 Code project folder itself, with `.mosaic/` directly inside it. The UI opens it with **Open Project Workspace**.
+- `autoApprove` defaults to `true`.
+  - `true`: `media-bridge write-selection` saves new proposals as `approved`. The agent continues with `pull-approved`, the render and `clean-temp` without a manual review.
+  - `false`: proposals stay `ai_pick`. The agent cleans up, stops, and waits for the user to approve in **AI Picks**.
+  - `removed_by_user` always survives, in both modes. The setting never allows a write to a device.
+  - Only the user decides. An agent changes it only when the user explicitly asks.
+- `<workspace>/.mosaic/settings.json` is how agents and the app share the setting. `media-bridge settings --workspace . [--auto-approve on|off]` reads and writes it with or without Mosaic running. A change made while Mosaic is running reaches the UI through `settings:updated`.
+- React keeps unsaved changes on top of any `settings:updated` payload, so an agent's change cannot undo a switch the user has just flipped.
 
 ---
 
@@ -321,7 +343,11 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 17. `clear_storage_bucket(bucket: String) -> StorageInventory` (`"thumbnail_cache" | "temp_cache" | "selected_media" | "outputs" | "all_local"`)
 18. `delete_storage_entry(bucket: String, relative_path: String) -> StorageInventory` (deletes a single local file/dir inside `.mosaic/temp_cache`, `.mosaic/selected_media`, or `.mosaic/output` — strictly refuses path traversal and NEVER touches USB!)
 19. `run_health_check() -> HealthReport`
-20. `reveal_in_finder(path: String) -> ()`
+20. `reveal_in_finder(path: String) -> ()` (Finder, Explorer or the Linux file manager; the name is historical)
+21. `approve_pending(media_ids: HashSet<String>) -> (SelectionFile, usize)` is a native UI command only.
+    **Approve All** submits the pending IDs displayed when clicked. The backend rechecks `ai_pick` under
+    the workspace lock, saves once, and returns the current selection and number changed. A change emits
+    `selection:updated`. Pulling originals remains a separate operation.
 
 ## 4. Exact Tauri Events Emitted by Rust -> React
 - `devices:updated` (`Vec<DeviceInfo>`)
@@ -330,9 +356,13 @@ All Rust structs use `#[serde(rename_all = "camelCase")]`.
 - `status:updated` (`StatusFile`)
 - `outputs:updated` (`Vec<OutputFile>`)
 - `storage:updated` (`StorageInventory`)
+- `settings:updated` (`AppSettings`): settings changed in the app, through `POST /api/settings`, or in `.mosaic/settings.json`. React applies them at once
 
 ## 5. Loopback HTTP Server (`127.0.0.1:<port>`, `token` via `?token=` or `Authorization: Bearer`)
-- `GET /health` → `{ ok: true, workspace, bridgePort }`
+- `GET /health` → `{ ok: true, workspace, bridgePort, mode, pid, os, autoApprove }`. Needs no token. `workspace` is `null` when none is open. `mode` is `"desktop"` or `"headless"`, so `media-bridge headless status` can tell which one is running
+- `GET /api/settings` → `AppSettings`
+- `POST /api/settings` → merges the given fields into the settings, returns `AppSettings` and emits `settings:updated`
+- `POST /api/shutdown` → `{ ok: true, stopping: true }` and stops a headless instance cleanly. Used by `media-bridge headless stop`. The desktop app keeps running and answers `409` with `error: "desktop_mode"`
 - `GET /api/devices` → `Vec<DeviceInfo>`
 - `GET /api/devices/:device_id/media?folder=...` → `Vec<MediaItem>`
 - `GET /api/devices/:device_id/folders` → `Vec<FolderNode>`
@@ -352,3 +382,31 @@ Runs under `~/.local/share/uv/tools/pymobiledevice3/bin/python` (resolved dynami
 - Supports both:
   1. **Persistent local HTTP daemon mode** (`--serve --port <p> --token <t>`) kept alive by Rust so `AfcService` sessions stay warm per UDID and serve `/devices`, `/folders`, `/media`, `/stream` (`206 Partial Content` via `pread`!), `/thumb` (FFmpeg/sips thumbnail from small prefix or EXIF; `404` for `audio` and `other`), `/probe` (`ffprobe` over HTTP Range for video and audio; `415` for `other`), and `/pull` (streaming copy + SHA-256) with sub-50ms latency!
   2. **Standalone CLI subcommands** (`devices`, `folders`, `media`, `pull`) for direct CLI verification & `media-bridge` fallback!
+
+## 7. Platforms
+
+| Layer | macOS | Linux | Windows |
+| --- | --- | --- | --- |
+| Drives and cards | `/Volumes/*`, `macOS Volume` | `/media/*`, `/run/media/*`, `/mnt/*`, `Linux Volume` | removable and external drive letters, `Windows Volume` |
+| iPhone | AFC, with the ImageCaptureCore probe: `AFC + ImageCaptureCore` | AFC through `usbmuxd`: `AFC (USB)` | AFC through Apple's USB driver: `AFC (USB)` |
+| Android | ADB, then `libmtp` | ADB, then `libmtp` | ADB |
+| Photo conversion | `sips` | ImageMagick, `heif-convert` or Pillow with `pillow-heif` | ImageMagick or Pillow with `pillow-heif` |
+| Titlebar | overlay with traffic lights, inset content | system window frame, no inset | system window frame, no inset |
+| Shortcuts | `⌘` | `Ctrl` | `Ctrl` |
+
+- Read-only access is the same everywhere. That includes desktop mounts of phones, such as `/run/user/*/gvfs/*`.
+- `helpers/iccore/` is built and used on macOS only.
+- `media-bridge check-tools` detects the system and reports FFmpeg and FFprobe with the filters `drawtext`, `subtitles`, `tonemap`, `loudnorm` and `silencedetect`; `python3`, `uv`, `pymobiledevice3`, `usbmuxd` (Linux), `adb` and `libmtp`; photo converters; `whisper-cli` and `sox`; and fonts. Each missing tool comes with an install command for that system. The command only reports. Installing is up to the agent or the user.
+- Agents run `check-tools` before scanning or editing and install only what the task needs.
+
+## 8. Headless Mode and the Single-Instance Rule
+
+Headless mode runs the backend (devices, loopback server, workspace, watcher) without a window or web view.
+
+- Start it with `media-bridge headless start --workspace <path>`, with the `mosaic-headless` binary, or with `mosaic --headless`. `mosaic-headless` builds with `--no-default-features`, so a server needs no WebKit.
+- **One instance per user, in either mode.** The running instance holds an exclusive lock on `instance.lock` and describes itself in `instance.json`. A second desktop or headless start fails while the lock is held. The system releases the lock if the process dies, so a stale `instance.json` never blocks a start.
+- `media-bridge headless status` reports whether Mosaic is running and in which mode. `media-bridge headless stop` ends a headless instance through `POST /api/shutdown`. It does not close the desktop app.
+- Both files are in Mosaic's settings folder `com.mosaic.desktop`, next to `config.json`: under `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` or `~/.config` on Linux, and `%APPDATA%` on Windows.
+- `instance.json` is `{ pid, mode, workspace, baseUrl, port, startedAt }` with mode `0600`. `workspace`, `baseUrl` and `port` are `null` while Mosaic starts. It never holds the session token. Mosaic removes it on exit and leaves `instance.lock` in place.
+- `.mosaic/bridge.json` has the same format and the same `0600` rule in both modes: `{ baseUrl, token, port, workspacePath, mode, pid }`. Mosaic removes it on exit.
+- An agent that started headless mode asks the user at the end whether to close it or keep it running. It never stops an instance it did not start.
