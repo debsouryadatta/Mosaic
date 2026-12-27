@@ -883,7 +883,7 @@ class MosaicAppMode(BridgeCli):
         self.assertFalse(self.run_cli("settings", "--workspace", other)["autoApprove"])
 
     # Direct mode only.
-    test_local_folder_device = test_android_over_adb = test_workspaces_on_devices_are_refused = None
+    test_android_over_adb = test_workspaces_on_devices_are_refused = None
 
 
 class Tools(BridgeCli):

@@ -641,14 +641,23 @@ class MosaicApp:
     def devices(self):
         return http_json(f"{self.base}/api/devices", self.token)
 
+    # The app only knows the plain folders opened in its window, which headless mode does not have. They are
+    # on this computer, so they are read directly.
+
     def folders(self, device_id):
+        if device_id.startswith("local:"):
+            return LocalFolders().folders(device_id)
         return http_json(f"{self.base}/api/devices/{quote(device_id, safe='')}/folders", self.token)
 
     def media(self, device_id, folder=None):
+        if device_id.startswith("local:"):
+            return LocalFolders().media(device_id, folder)
         query = f"?folder={quote(folder, safe='')}" if folder else ""
         return media_catalog(f"{self.base}/api/devices/{quote(device_id, safe='')}/media{query}", self.token)
 
     def locate(self, device_id, path):
+        if device_id.startswith("local:"):
+            return LocalFolders().locate(device_id, path)
         return f"{self.base}/media/{quote(device_id, safe='')}/{quote(path)}?token={quote(self.token, safe='')}"
 
 
